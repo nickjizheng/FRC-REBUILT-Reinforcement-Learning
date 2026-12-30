@@ -15,3 +15,8 @@ results/stage_e/*.json text eol=lf
 docs/media/stage-e/*.webp binary
 docs/media/stage-e/*.mp4 binary
 docs/media/stage-e/*.png binary
+
+# The self-contained eDrawings viewer embeds the CAD assembly and its runtime.
+# Keep the project dashboards measurable as ordinary HTML.
+assets/robot_reference/precise_original.html linguist-generated
+tools/_vendor/** linguist-vendored

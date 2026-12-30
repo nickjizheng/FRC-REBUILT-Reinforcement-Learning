@@ -9,7 +9,7 @@ with depth sensing, spatial memory and a shared team policy.
 
 ## The alliance match
 
-[![Three simultaneous volleys in the blue alliance zone. Open the full recording.](media/stage-e/volley.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-729.mp4)
+https://github.com/user-attachments/assets/09f2e8b7-ab6a-4d3a-a65c-3a0d77298516
 
 | Starting lane | AUTO | TELEOP | Total |
 |:---|---:|---:|---:|
@@ -62,7 +62,7 @@ FIRST’s scorecards for [Final 1](https://frc-events.firstinspires.org/2026/CMP
 
 ## The solo match
 
-[![Single robot shooting in the 3D Isaac Sim rerun. Open all six trips.](media/stage-e/solo-field.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282.mp4)
+https://github.com/user-attachments/assets/3dccdc7a-ccb3-4c7c-ba8d-321f999313a9
 
 **[Full 3D rerun · 2:40](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282.mp4)** · [1080p at 30 fps](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-1080p30.mp4) · [With all four cameras](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-route-rerun.mp4)
 
@@ -79,7 +79,7 @@ chapters follow that rerun.
 
 ### Original solo telemetry
 
-[![Original solo route, load, shot count and score, sampled at 10 Hz.](media/stage-e/solo.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4)
+https://github.com/user-attachments/assets/33312f6c-eb98-469d-a2e9-9616b814915e
 
 The [original telemetry video](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4) and the
 table below use the training episode’s counters.
@@ -101,7 +101,7 @@ effect of adding teammates. Neither match included an opposing alliance.
 
 ## Four cameras, one local map
 
-[![Four cameras and the live RGB-D projection at the recorded poses of robot 1.](media/stage-e/vision.webp)](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)
+https://github.com/user-attachments/assets/0938a3a3-062a-4c75-a308-4c87cf35659d
 
 **[Full vision replay · 2:43](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)** · [Still frame](media/stage-e/perception.png) · [Rebuild the map](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-rgbd.zip)
 

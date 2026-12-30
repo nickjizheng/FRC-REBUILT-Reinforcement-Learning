@@ -71,6 +71,9 @@
       160,
       160
     ],
-    "source": "Isaac Sim RGB-D re-render at each recorded pose"
-  }
+    "source": "Isaac Sim RGB-D re-render at each recorded pose",
+    "web_sha256": "544abf6691e83c59182a2ead2650fb72246bbe73c5d52a71e4fcb14a9cb1bf44",
+    "web_player": "https://github.com/user-attachments/assets/0938a3a3-062a-4c75-a308-4c87cf35659d"
+  },
+  "web_player": "https://github.com/user-attachments/assets/09f2e8b7-ab6a-4d3a-a65c-3a0d77298516"
 }

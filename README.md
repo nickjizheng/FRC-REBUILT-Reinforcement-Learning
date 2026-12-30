@@ -12,7 +12,7 @@ I trained **3 robots via reinforcement learning (RL) in NVIDIA Isaac Sim** to sc
 
 ## Stage E · Three robots · 729 FUEL
 
-[![Three robots shoot together at the blue HUB. Open the full 729 FUEL match.](docs/media/stage-e/volley.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-729.mp4)
+https://github.com/user-attachments/assets/09f2e8b7-ab6a-4d3a-a65c-3a0d77298516
 
 **[Full match · 2:43](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-729.mp4)** · [1080p at 30 fps](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-1080p30.mp4) · [Recorded trajectories](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-729-replay.zip)
 
@@ -22,7 +22,7 @@ The **17-FUEL lead** came from the opening. The simulated alliance scored
 
 ## Single robot · 282 FUEL
 
-[![The solo robot scores at the blue HUB in Isaac Sim. Open the full 3D route rerun.](docs/media/stage-e/solo-field.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282.mp4)
+https://github.com/user-attachments/assets/3dccdc7a-ccb3-4c7c-ba8d-321f999313a9
 
 **[Full 3D rerun · 2:40](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282.mp4)** · [1080p at 30 fps](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-1080p30.mp4) · [Four-camera edition](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-route-rerun.mp4) · [Original telemetry](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4)
 
@@ -33,7 +33,7 @@ feeder targeting the recorded total. [See the original counters and the rerun de
 
 ## What the robot sees
 
-[![Four onboard cameras and their fused map move together as robot 1 collects FUEL. Open the full vision replay.](docs/media/stage-e/vision.webp)](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)
+https://github.com/user-attachments/assets/0938a3a3-062a-4c75-a308-4c87cf35659d
 
 **[Full camera and map replay · 2:43](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)** · [Inspect a single frame](docs/media/stage-e/perception.png) · [Download the RGB-D sample](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-rgbd.zip)
 

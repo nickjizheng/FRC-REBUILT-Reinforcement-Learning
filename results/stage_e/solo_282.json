@@ -76,7 +76,8 @@
       "score_mismatches": 0,
       "source_samples": 1600,
       "source_fps": 10,
-      "web_sha256": "1e6331496e5714009f852f6ec7a244e189ced67eb4c3f0796177a979d68e198e"
+      "web_sha256": "1e6331496e5714009f852f6ec7a244e189ced67eb4c3f0796177a979d68e198e",
+      "web_player": "https://github.com/user-attachments/assets/3dccdc7a-ccb3-4c7c-ba8d-321f999313a9"
     }
   },
   "assets": {
@@ -86,7 +87,8 @@
     },
     "FRC-282-telemetry.mp4": {
       "bytes": 3684493,
-      "sha256": "7d7a7747fddd41070a2c89bc148d78563f9a3f44c26e72b8e173f30ce047b0b3"
+      "sha256": "7d7a7747fddd41070a2c89bc148d78563f9a3f44c26e72b8e173f30ce047b0b3",
+      "web_player": "https://github.com/user-attachments/assets/33312f6c-eb98-469d-a2e9-9616b814915e"
     },
     "FRC-282-1080p30.mp4": {
       "sha256": "4f678ff8c766064a6716a66f4f971fa45af4c03ecf19f396e56a702c33213d31",

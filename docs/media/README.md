@@ -3,9 +3,11 @@
 ## Stage E
 
 - [Three robots, 729 FUEL](stage-e/FRC-729.mp4) · 163 seconds with the disabled transition.
-- [Solo, 282 FUEL](stage-e/FRC-282-telemetry.mp4) · 160 seconds of original telemetry.
+- [Solo, 282 FUEL](stage-e/FRC-282.mp4) · 160-second 3D rerun of the recorded route.
+- [Solo telemetry](stage-e/FRC-282-telemetry.mp4) · the original six trips and counters.
+- [What the robot sees](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4) · four views and the fused map across the 729 FUEL match.
 - [Sensor views](stage-e/perception.png) and [scoring timeline](stage-e/scoring.png).
-- [Release downloads](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/tag/v1.1.0) include the 1080p alliance match and a separate 3D rerun of the solo route.
+- [Release downloads](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/tag/v1.1.0) include both 1080p field videos and a four-camera solo edition.
 
 See [how the matches were captured and verified](../STAGE_E.md).
 

@@ -39,13 +39,50 @@ for this exact match.
 
 [Match metadata](../results/stage_e/match_729.json) · [HUB events](../results/stage_e/hub_729.json) · [10 Hz counters](../results/stage_e/replay_729.csv)
 
+## The Houston final
+
+The **729 FUEL** run set this project’s unopposed simulation record.
+The 2026 FRC world champions, teams 4065, 4414 and 1323, scored **712 FUEL**
+in the deciding Einstein final in Houston. Their human drivers controlled the
+robots during TELEOP against an opposing alliance. FIRST credited all 712
+points to FUEL. [Official match breakdown](https://frc-events.firstinspires.org/2026/CMPTX/playoffs/16)
+
+| Alliance | AUTO | TELEOP | Total FUEL |
+|:---|---:|---:|---:|
+| Three simulated robots in NVIDIA Isaac Sim | 199 | 530 | **729** |
+| 2026 FRC world champions in Houston | 177 | 535 | **712** |
+| Simulation minus championship final | +22 | −5 | **+17** |
+
+The simulated alliance gained 22 in its programmed opening. The champions
+scored five more during TELEOP. The simulation ran unopposed, so these
+numbers alone cannot establish how the trained policy would perform against
+the champions on a real field.
+
+FIRST’s scorecards for [Final 1](https://frc-events.firstinspires.org/2026/CMPTX/playoffs/14), [Final 2](https://frc-events.firstinspires.org/2026/CMPTX/playoffs/15) and the [tiebreaker](https://frc-events.firstinspires.org/2026/CMPTX/playoffs/16) show that 712 was the highest score in the finals series.
+
 ## The solo match
 
-[![Original single-robot telemetry showing the logged route, load and score.](media/stage-e/solo.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4)
+[![Single robot shooting in the 3D Isaac Sim rerun. Open all six trips.](media/stage-e/solo-field.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282.mp4)
 
-The highest recorded solo match finished at **282 FUEL from 294 shots**
-(95.9%). It was an exploratory training episode with the earlier solo
-policy and its phase controller. All six trips contributed to the final score.
+**[Full 3D rerun · 2:40](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282.mp4)** · [1080p at 30 fps](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-1080p30.mp4) · [With all four cameras](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-route-rerun.mp4)
+
+The original solo run scored **282 FUEL from 294 shots** (95.9%). It was
+an exploratory training episode with the earlier solo policy and its phase
+controller. The archive preserved the route and counters for all 160
+seconds, but individual FUEL positions for only the final four.
+
+Both 3D editions show a separate physical rerun of that route. Steering
+corrections and a feeder targeting the original total produced **282 entries
+on 292 shots**. The 1080p edition uses the same 1,600 recorded poses as the
+four-camera edition, with two intermediate 3D frames per sample. All six
+chapters follow that rerun.
+
+### Original solo telemetry
+
+[![Original solo route, load, shot count and score, sampled at 10 Hz.](media/stage-e/solo.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4)
+
+The [original telemetry video](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4) and the
+table below use the training episode’s counters.
 
 | Trip | First to last score | Scored | Running total |
 |---:|:---|---:|---:|
@@ -56,13 +93,6 @@ policy and its phase controller. All six trips contributed to the final score.
 | 5 | 139.1–142.2 s | 54 | 264 |
 | 6 | 158.9–159.8 s | 18 | **282** |
 
-**[Original telemetry · 2:40](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4)** follows all
-1,600 logged samples of position, load, shots and goals. Only the last
-four seconds of individual FUEL positions survived. The [separate 3D route
-rerun](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-route-rerun.mp4) uses steering corrections and a feeder
-targeting the original total. It produced 282 entries on 292 shots with
-new trajectories. The original telemetry supplies the solo result.
-
 The solo run used an earlier contact model and included exploration.
 Trip counts and scores across these two demonstrations do not measure the
 effect of adding teammates. Neither match included an opposing alliance.
@@ -71,12 +101,19 @@ effect of adding teammates. Neither match included an opposing alliance.
 
 ## Four cameras, one local map
 
-![Four RGB camera frames and the RGB channels of their fused robot-relative grid.](media/stage-e/perception.png)
+[![Four cameras and the live RGB-D projection at the recorded poses of robot 1.](media/stage-e/vision.webp)](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)
+
+**[Full vision replay · 2:43](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)** · [Still frame](media/stage-e/perception.png) · [Rebuild the map](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-rgbd.zip)
+
+This video follows robot 1 through the 729 FUEL match, including the disabled
+transition. For each of the 1,630 recorded poses, Isaac Sim re-renders four
+synchronized RGB-D views. The map on the right shows the RGB channels of
+the current projection, before the network updates its memory. The arrow
+and grid lines are annotations. The original capture stores physical
+poses, so individual pixels can differ from the training frames.
 
 At **25.2 seconds** of play, robot 1 carries 20 FUEL. Its intake camera
-sees a loose cluster and the right camera sees two teammates. These views
-were rendered again at the saved robot and mechanism poses, 28.2 seconds
-into the alliance video.
+sees a loose cluster and the right camera sees two teammates. This corresponds to 28.2 seconds in the video.
 
 1. **Project.** Each robot samples four synchronized 640 × 360 RGB-D views.
    The [projection code](../src/frc_rebuilt/rl/surround.py) uses axial depth,
@@ -114,7 +151,7 @@ checkpoint. The release omits private training traces and optimizer state.
 ## Verify the recordings
 
 From the repository root, run the following with Python 3.11 and NumPy.
-The built-in check hashes both compact videos, matches individual HUB
+The built-in check hashes all three compact videos, matches individual HUB
 events to the credited robots, checks every alliance score sample and
 reconciles the solo volleys against the original counters.
 
@@ -166,9 +203,11 @@ the [1080p video](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learn
 ```powershell
 python scripts/rl/verify_stage_e.py --replay artifacts/stage-e/stage-e-729-replay.zip --render runs/replay729
 python scripts/rl/stage_e_views.py --archive runs/replay729/team-audit/full_physics/seed_10346_qnje7wps.npy --out runs/views729 --robot 1 --ticks 282
+python scripts/rl/stage_e_views.py --archive runs/replay729/team-audit/full_physics/seed_10346_qnje7wps.npy --video runs/robot-1-vision.mp4 --robot 1
 ```
 
 The first command writes a field video and verification report to
 `runs/replay729/video/`. The second renders the four camera views and fused
-grid from the selected frame. Graphics settings and drivers can change
+grid from the selected frame. The third writes the complete camera and map
+video at 10 Hz. Graphics settings and drivers can change
 individual pixels. Use the supplied RGB-D sample for a numerical comparison.

@@ -4,39 +4,54 @@
 [![Stage E release](https://img.shields.io/badge/Stage_E-v1.1.0-147e82)](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/tag/v1.1.0)
 [![Isaac Sim 5.1](https://img.shields.io/badge/Isaac_Sim-5.1-426725)](docs/FIELD.md)
 
-After the 2026 New York Regional, I wanted to see how much of driving an FRC
-robot a policy could learn from experience. I built a field in NVIDIA Isaac Sim,
-trained a robot to find and score FUEL, then put three robots on the same field
-to see how they would share it.
+I trained **3 robots via reinforcement learning (RL) in NVIDIA Isaac Sim** to
+score **729 FUEL autonomously** in an unopposed match, breaking the project’s
+simulation record.
 
-## Stage E · Full matches
+That’s **17 more** than the world champions’ **[712 FUEL](https://frc-events.firstinspires.org/2026/CMPTX/playoffs/16)**
+in the deciding match of the **2026 FRC Championship finals in Houston**.
+The champions faced another alliance, with human drivers taking over after
+AUTO.
 
-| Three robots · 729 FUEL | Single robot · 282 FUEL |
-|:---:|:---:|
-| [![Three robots shoot together at the blue HUB. Open the full alliance match.](docs/media/stage-e/volley.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-729.mp4) | [![Original solo route, hopper count and score. Open the full telemetry replay.](docs/media/stage-e/solo.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4) |
-| **[Full match · 2:43](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-729.mp4)** · [1080p MP4](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-1080p30.mp4) | **[Original telemetry · 2:40](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4)** · [3D route rerun](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-route-rerun.mp4) |
-| 199 in AUTO + 530 in TELEOP | 282 scores from 294 shots across six trips |
+[How the policy works](docs/STAGE_E.md) · [Models and videos](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/tag/v1.1.0) · [Verify the scores](docs/STAGE_E.md#verify-the-recordings)
 
-These are the highest recorded scores in the unopposed Stage E simulations.
-The alliance video uses the original robot and FUEL trajectories. The solo
-log preserved the full route and counters, but only the last four seconds of
-individual FUEL positions. The separate 3D rerun uses steering corrections
-and a feeder set to reproduce the original total.
+<a id="stage-e--full-matches"></a>
 
-**[Read the method](docs/STAGE_E.md)** · **[Download the models and recordings](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/tag/v1.1.0)** · **[Verify both scores](docs/STAGE_E.md#verify-the-recordings)**
+## Stage E · Three robots · 729 FUEL
+
+[![Three robots shoot together at the blue HUB. Open the full 729 FUEL match.](docs/media/stage-e/volley.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-729.mp4)
+
+**[Full match · 2:43](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-729.mp4)** · [1080p at 30 fps](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-1080p30.mp4) · [Recorded trajectories](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-729-replay.zip)
+
+The difference came from the opening. The simulated alliance scored **199
+in AUTO** and **530 in TELEOP**. In Houston, the champions scored **177**
+and **535**. [Compare the two matches](docs/STAGE_E.md#the-houston-final).
+
+## Single robot · 282 FUEL
+
+[![The solo robot scores at the blue HUB in Isaac Sim. Open the full 3D route rerun.](docs/media/stage-e/solo-field.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282.mp4)
+
+**[Full 3D rerun · 2:40](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282.mp4)** · [1080p at 30 fps](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-1080p30.mp4) · [Four-camera edition](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-route-rerun.mp4) · [Original telemetry](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4)
+
+The solo policy scored **282 FUEL in six trips**. The original log kept
+the entire route but only the final four seconds of individual FUEL motion.
+The 3D video follows that route in PhysX with steering corrections and a
+feeder targeting the recorded total. [See the original counters and the rerun details](docs/STAGE_E.md#the-solo-match).
 
 ## What the robot sees
 
-Each robot combines four synchronized color and depth cameras into an
-8 × 8 m map. As it turns, it shifts and rotates its memory to keep a pile of
-FUEL in the same place on the field. A visibility mask distinguishes bare
-carpet from places the cameras cannot see.
+[![Four onboard cameras and their fused map move together as robot 1 collects FUEL. Open the full vision replay.](docs/media/stage-e/vision.webp)](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)
 
-[![Four camera views and the fused bird’s-eye map for robot 1 at 25.2 seconds of match time.](docs/media/stage-e/perception.png)](docs/STAGE_E.md#four-cameras-one-local-map)
+**[Full camera and map replay · 2:43](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)** · [Inspect a single frame](docs/media/stage-e/perception.png) · [Download the RGB-D sample](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-rgbd.zip)
 
-The right camera sees both teammates. The grid shows only the visible
-surfaces reconstructed from depth. [Download this observation](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-rgbd.zip)
-to rebuild the map from the pixels and camera poses.
+At **0:28.2** in the alliance video, the front camera sees a pile of FUEL
+and the right camera sees both teammates. The map combines all four views
+into an **8 × 8 m** grid. The arrow points forward. A visibility mask lets
+the policy distinguish bare carpet from places it cannot see.
+
+I re-rendered the cameras at the recorded poses and rebuilt the map from
+depth at 10 Hz. The video shows the RGB channels of each observation.
+The policy also uses height, visibility and [spatial memory](docs/STAGE_E.md#four-cameras-one-local-map).
 
 ## How the alliance plays
 
@@ -57,6 +72,11 @@ total from 199 to 380. The [10 Hz score trace](results/stage_e/replay_729.csv) s
 robot contributes to that burst.
 
 ## Earlier work · Stages A–D
+
+After the 2026 New York Regional, I wanted to see how much of driving an FRC
+robot a policy could learn from experience. I built a field in NVIDIA Isaac Sim,
+trained a robot to find and score FUEL, then put three robots on the same field
+to see how they would share it.
 
 The first system used three RGB cameras and a DrQ-v2 learner. It progressed
 from collecting one pile to playing a full match on a 456-FUEL field.

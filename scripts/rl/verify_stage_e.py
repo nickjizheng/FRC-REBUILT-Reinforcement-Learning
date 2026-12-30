@@ -63,6 +63,13 @@ def scores():
     with (DATA / info["recording"]).open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
     verify_scores(info, ledger, rows)
+    cameras = info["vision_replay"]
+    require(cameras["robot"] in range(1, info["robots"] + 1)
+            and cameras["cameras"] == info["cameras_per_robot"] == 4
+            and cameras["frames"] == len(rows)
+            and cameras["seconds"] == info["video"]["seconds"]
+            and cameras["fps"] == HZ
+            and cameras["file"] in info["assets"], "Vision replay is out of sync")
     verify_file(VIDEO, info["web_sha256"])
     return info, ledger, rows
 
@@ -72,6 +79,15 @@ def solo_scores():
     meta = json.loads((DATA / "solo_282.json").read_bytes())
     name = "FRC-282-telemetry.mp4"
     verify_file(VIDEO.parent / name, meta["assets"][name]["sha256"])
+    rerun = meta["physics_rerun"]
+    movie = rerun["video"]
+    verify_file(VIDEO.parent / "FRC-282.mp4", movie["web_sha256"])
+    require(rerun["score"] == rerun["hub_entries"] == meta["score"]
+            and movie["source_samples"] == meta["ticks"]
+            and movie["source_fps"] == HZ
+            and movie["frames"] == movie["seconds"] * movie["fps"]
+            and movie["seconds"] == meta["ticks"] / HZ
+            and movie["score_mismatches"] == 0, "Solo rerun metadata mismatch")
     with (DATA / "solo_282.csv").open(encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f))
     require(len(rows) == meta["ticks"] == 160 * HZ, "Solo duration mismatch")

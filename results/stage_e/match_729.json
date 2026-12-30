@@ -49,7 +49,28 @@
     "stage-e-rgbd.zip": {
       "sha256": "dc1c0b5eff8488544833c9d417e9cae233ac819cb1c58cf6eb02f3ee6ff7bd37",
       "bytes": 2811640
+    },
+    "FRC-729-robot-1-vision.mp4": {
+      "sha256": "ac597b4dbaef52ce6889f8ba53833302af0274efe0a1fbdf1bfaed6b066112b8",
+      "bytes": 90768509
     }
   },
-  "web_sha256": "6cbc05890d1d03ff9edf9341c0e61e493d01a4e558ffaf010989b12248326b18"
+  "web_sha256": "6cbc05890d1d03ff9edf9341c0e61e493d01a4e558ffaf010989b12248326b18",
+  "vision_replay": {
+    "file": "FRC-729-robot-1-vision.mp4",
+    "frames": 1630,
+    "video_size": [
+      1920,
+      1080
+    ],
+    "fps": 10,
+    "seconds": 163,
+    "robot": 1,
+    "cameras": 4,
+    "grid": [
+      160,
+      160
+    ],
+    "source": "Isaac Sim RGB-D re-render at each recorded pose"
+  }
 }

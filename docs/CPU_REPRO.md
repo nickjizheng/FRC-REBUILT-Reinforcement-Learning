@@ -60,7 +60,7 @@ headers are rounded to two decimals. Verified values are:
 ## 3. Stage E match verification
 
 Run `python scripts/rl/verify_stage_e.py` from the repository root. It checks
-the two included MP4 files against their hashes, reconstructs the alliance
+the three included MP4 files against their hashes, reconstructs the alliance
 score from timestamped HUB events and reconciles all six solo volleys with
 the time series. To reproject a four-camera sample or check the frozen
 networks, follow the [Stage E guide](STAGE_E.md#verify-the-recordings).

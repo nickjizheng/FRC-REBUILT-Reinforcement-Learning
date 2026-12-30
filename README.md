@@ -4,14 +4,7 @@
 [![Stage E release](https://img.shields.io/badge/Stage_E-v1.1.0-147e82)](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/tag/v1.1.0)
 [![Isaac Sim 5.1](https://img.shields.io/badge/Isaac_Sim-5.1-426725)](docs/FIELD.md)
 
-I trained **3 robots via reinforcement learning (RL) in NVIDIA Isaac Sim** to
-score **729 FUEL autonomously** in an unopposed match, breaking the project’s
-simulation record.
-
-That’s **17 more** than the world champions’ **[712 FUEL](https://frc-events.firstinspires.org/2026/CMPTX/playoffs/16)**
-in the deciding match of the **2026 FRC Championship finals in Houston**.
-The champions faced another alliance, with human drivers taking over after
-AUTO.
+I trained **3 robots via reinforcement learning (RL) in NVIDIA Isaac Sim** to score **729 FUEL autonomously**, **breaking** the [**712-FUEL mark**](https://frc-events.firstinspires.org/2026/CMPTX/playoffs/16) the world champions set with human drivers at the **2026 FRC Championship finals in Houston**.
 
 [How the policy works](docs/STAGE_E.md) · [Models and videos](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/tag/v1.1.0) · [Verify the scores](docs/STAGE_E.md#verify-the-recordings)
 
@@ -23,9 +16,9 @@ AUTO.
 
 **[Full match · 2:43](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-729.mp4)** · [1080p at 30 fps](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-1080p30.mp4) · [Recorded trajectories](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-729-replay.zip)
 
-The difference came from the opening. The simulated alliance scored **199
-in AUTO** and **530 in TELEOP**. In Houston, the champions scored **177**
-and **535**. [Compare the two matches](docs/STAGE_E.md#the-houston-final).
+The **17-FUEL lead** came from the opening. The simulated alliance scored
+**199 in AUTO** and **530 in TELEOP**. In Houston, the champions scored
+**177** and **535**. [Compare the two matches](docs/STAGE_E.md#the-houston-final).
 
 ## Single robot · 282 FUEL
 

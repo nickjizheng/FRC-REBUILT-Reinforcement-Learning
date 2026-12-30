@@ -33,7 +33,7 @@ feeder targeting the recorded total. [See the original counters and the rerun de
 
 ## What the robot sees
 
-https://github.com/user-attachments/assets/0938a3a3-062a-4c75-a308-4c87cf35659d
+[![Four onboard cameras and their fused map move together as robot 1 collects FUEL. Open the full vision replay.](docs/media/stage-e/vision.webp)](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)
 
 **[Full camera and map replay · 2:43](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)** · [Inspect a single frame](docs/media/stage-e/perception.png) · [Download the RGB-D sample](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-rgbd.zip)
 

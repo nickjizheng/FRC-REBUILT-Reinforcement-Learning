@@ -2,6 +2,7 @@
 import json
 
 import numpy as np
+from PIL import Image
 import pytest
 
 from scripts.rl import stage_e_vision as views
@@ -42,22 +43,39 @@ def test_four_tiles_keep_their_order_and_the_map_is_robot_relative():
     assert grid[80, 80].tolist() == [0, 0, 0]
 
 
-def test_full_stage_e_videos_are_embedded_as_standalone_github_players():
+def test_match_videos_are_embedded_as_standalone_github_players():
     alliance = json.loads((audit.DATA / "match_729.json").read_bytes())
     solo = json.loads((audit.DATA / "solo_282.json").read_bytes())
     team = alliance["web_player"]
     rerun = solo["physics_rerun"]["video"]["web_player"]
-    cameras = alliance["vision_replay"]["web_player"]
     telemetry = solo["assets"]["FRC-282-telemetry.mp4"]["web_player"]
-    assert len({team, rerun, cameras, telemetry}) == 4
+    assert len({team, rerun, telemetry}) == 3
     for page, players in (
-        ("README.md", [team, rerun, cameras]),
-        ("docs/STAGE_E.md", [team, rerun, telemetry, cameras]),
+        ("README.md", [team, rerun]),
+        ("docs/STAGE_E.md", [team, rerun, telemetry]),
     ):
         # GitHub renders an attachment as a video when its URL is a paragraph of its own.
         paragraphs = (audit.ROOT / page).read_text(encoding="utf-8").split("\n\n")
         embedded = [p for p in paragraphs if p.startswith("https://github.com/user-attachments/assets/")]
         assert embedded[:len(players)] == players
+
+
+def test_vision_preview_loops_and_links_to_the_complete_camera_replay():
+    vision = json.loads((audit.DATA / "match_729.json").read_bytes())["vision_replay"]
+    for page in ("README.md", "docs/STAGE_E.md"):
+        text = (audit.ROOT / page).read_text(encoding="utf-8")
+        preview, = (line for line in text.splitlines() if "stage-e/vision.webp" in line)
+        assert preview.startswith("[![") and preview.endswith("/" + vision["file"] + ")")
+        assert vision["web_player"] not in text
+    with Image.open(audit.VIDEO.parent / "vision.webp") as clip:
+        assert clip.is_animated and clip.info["loop"] == 0
+        assert clip.width >= 960 and clip.width * 9 == clip.height * 16
+        elapsed_ms = 0
+        for i in range(clip.n_frames):
+            clip.seek(i)
+            clip.load()
+            elapsed_ms += clip.info["duration"]
+        assert 0 < elapsed_ms < 10000
 
 
 def test_telemetry_and_rerun_keep_separate_shot_counts():

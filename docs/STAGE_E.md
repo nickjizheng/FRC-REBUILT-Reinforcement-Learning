@@ -101,7 +101,7 @@ effect of adding teammates. Neither match included an opposing alliance.
 
 ## Four cameras, one local map
 
-https://github.com/user-attachments/assets/0938a3a3-062a-4c75-a308-4c87cf35659d
+[![Four cameras and the live RGB-D projection at the recorded poses of robot 1.](media/stage-e/vision.webp)](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)
 
 **[Full vision replay · 2:43](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-robot-1-vision.mp4)** · [Still frame](media/stage-e/perception.png) · [Rebuild the map](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-rgbd.zip)
 

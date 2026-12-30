@@ -1,10 +1,10 @@
 """Milestone 2/3: vectorized physics throughput.
 
-Clones the exported env template (``assets/rl/env_template.usd``) with
+Clones the exported env template (``assets/rl/env_template_contact.usd``) with
 ``GridCloner`` across N envs on ONE shared GPU PhysicsScene, then measures
 aggregate physics-steps/s, env-steps/s, and policy-transitions/s (action-repeat
-6) plus VRAM. This is the go/no-go for the >=8 policy-tx/s throughput gate.
-Physics only for now; tiled cameras next.
+24) plus VRAM. This estimates a physics-only upper bound. For measured
+throughput with control and cameras use vec_env_smoke.py.
 """
 from __future__ import annotations
 
@@ -20,8 +20,11 @@ os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
-TEMPLATE = PROJECT_ROOT / "assets" / "rl" / "env_template.usd"
-ACTION_REPEAT = 6
+TEMPLATE = PROJECT_ROOT / "assets" / "rl" / "env_template_contact.usd"
+from frc_rebuilt.rl.spec import CompetitionRLSpec
+
+SPEC = CompetitionRLSpec()
+ACTION_REPEAT = SPEC.physics_steps_per_action
 
 
 def vram_mb() -> int | None:
@@ -74,7 +77,8 @@ def main() -> None:
         physx = PhysxSchema.PhysxSceneAPI.Apply(scene.GetPrim())
         physx.CreateEnableGPUDynamicsAttr(True)
         physx.CreateBroadphaseTypeAttr("GPU")
-        physx.CreateTimeStepsPerSecondAttr(60)
+        physx.CreateEnableCCDAttr(True)
+        physx.CreateTimeStepsPerSecondAttr(SPEC.physics_hz)
         physx.CreateGpuFoundLostPairsCapacityAttr(2097152)
         physx.CreateGpuTotalAggregatePairsCapacityAttr(2097152)
         physx.CreateGpuMaxRigidContactCountAttr(2097152)
@@ -132,7 +136,7 @@ def main() -> None:
         print(f"EXPR robot='{robot_expr}' fuel='{fuel_expr}'", flush=True)
         try:
             sim = SimulationContext(
-                physics_dt=1 / 60, rendering_dt=1 / 60, stage_units_in_meters=1.0
+                physics_dt=1 / SPEC.physics_hz, rendering_dt=1 / 60, stage_units_in_meters=1.0
             )
             sim.reset()
             print("SIM_RESET_OK", flush=True)

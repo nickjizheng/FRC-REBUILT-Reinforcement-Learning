@@ -41,6 +41,33 @@ def test_parser_caps_physics_environments_at_two(tmp_path):
         module.parse_args(_required_args(tmp_path) + ["--num-envs", "3"])
 
 
+def test_stage_d_launcher_reaches_the_same_masks_and_match_rules_as_collection(tmp_path):
+    from frc_rebuilt.rl.vec_env import VecEnvCfg
+
+    module = _module()
+    args = module.parse_args(_required_args(tmp_path) + """
+        --stage-d --stage-d-first-inactive blue --stage-d-ferry
+        --stage-d-ferry-dump-on-press --stage-d-ferry-entitled-only
+        --stage-d-ferry-blackout-only --stage-d-ferry-min-load 10
+        --stage-d-return-when-live --stage-d-live-return-load 26
+        --stage-d-return-lead-s 8 --stage-d-owncourt-loop
+        --stage-d-owncourt-min-balls 2 --stage-d-owncourt-rearm
+        --stage-d-owncourt-blackout-intake --stage-d-prefix-rescue-s 4
+    """.split())
+    metadata = {"stage_d_ferry": True, "reward_revision": "stage_d_v1",
+                "intake_during_return": False, "preferred_repeat_load": 0}
+    cfg = VecEnvCfg(**module._evaluation_settings(args, metadata))
+    assert cfg.stage_d and cfg.stage_d_first_inactive == "blue"
+    assert cfg.stage_d_ferry and cfg.stage_d_ferry_min_load == 10
+    assert cfg.stage_d_ferry_dump_on_press and cfg.stage_d_owncourt_blackout_intake
+    assert cfg.stage_d_return_lead_s == 8 and cfg.stage_d_prefix_rescue_s == 4
+    assert not cfg.cycle_v2_collect_until_preferred
+    metadata.update(preferred_repeat_load=28, collect_stall_steps=10)
+    assert module._evaluation_settings(args, metadata)["cycle_v2_collect_until_preferred"]
+    with pytest.raises(ValueError, match="stage_d_ferry"):
+        module._evaluation_settings(args, dict(metadata, stage_d_ferry=False))
+
+
 def test_parser_separates_environment_and_action_seeds(tmp_path):
     module = _module()
     args = module.parse_args(
@@ -327,6 +354,19 @@ def test_summary_uses_qualified_cycle_milestone_and_dump_counts():
     assert summary["cycles_completed"] == 1
     assert summary["clean_dumps"] == 3
     assert summary["milestone_episodes"]["cycle_scored"] == 1
+
+
+def test_unhealthy_terminals_remain_counted_but_cannot_be_successes_or_teachers():
+    module = _module()
+    bad = {"terminal_reason": "unhealthy", "scored": 999, "cycles_completed": 2,
+           "milestones": {"returned_home": 2}}
+    assert not module.episode_succeeded(bad)
+    assert module.capture_tier(bad, include_returned_home=True) is None
+    result = module.summarize([bad, {"scored": 0, "terminal_reason": "horizon"}])
+    assert result["episodes"] == 2 and result["unhealthy_episodes"] == 1
+    assert result["healthy_episodes"] == 1
+    assert result["mean_scored"] == result["max_scored"] == 0
+    assert module.summarize([bad])["mean_scored"] is None
 
 
 def test_output_refuses_to_overwrite_by_default(tmp_path):

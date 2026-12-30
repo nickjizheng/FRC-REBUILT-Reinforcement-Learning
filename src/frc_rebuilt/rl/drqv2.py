@@ -29,7 +29,7 @@ def _stagec_v2_executed_action_policy_torch(
     proprio: torch.Tensor,
     *,
     intake_during_return: bool = False,
-    stage_d_ferry: bool = False,
+    stage_d_ferry: bool | torch.Tensor = False,
 ) -> torch.Tensor:
     """Apply the collector's Stage-C v2 action contract inside learning.
 
@@ -65,7 +65,11 @@ def _stagec_v2_executed_action_policy_torch(
     # stage_d_ferry ferry is forced off only in SCORE (post-first), else in
     # every post-first phase, so Bellman/actor-Q targets match the executed
     # action manifold.
-    if stage_d_ferry:
+    if isinstance(stage_d_ferry, torch.Tensor):
+        if stage_d_ferry.shape != phases.shape or stage_d_ferry.dtype != torch.bool:
+            raise ValueError("expected a boolean ferry mask for each batch row")
+        ferry_off = post_first & (~stage_d_ferry | phases.eq(_STAGEC_V2_SCORE))
+    elif stage_d_ferry:
         ferry_off = post_first & phases.eq(_STAGEC_V2_SCORE)
     else:
         ferry_off = post_first
@@ -243,13 +247,18 @@ class DrQV2Agent:
         return cfg.stddev_start + (cfg.stddev_end - cfg.stddev_start) * mix
 
     @torch.no_grad()
-    def act(self, frames: np.ndarray, proprio: np.ndarray, explore: bool) -> np.ndarray:
+    def act(
+        self, frames: np.ndarray, proprio: np.ndarray, explore: bool, *,
+        generator: torch.Generator | None = None,
+    ) -> np.ndarray:
         obs = torch.as_tensor(frames, device=self.device)
         pro = torch.as_tensor(proprio, device=self.device, dtype=torch.float32)
         feat = self.encoder(obs)
         mean = self.actor(feat, pro)
         if explore:
-            noise = torch.randn_like(mean) * self.stddev()
+            noise = torch.randn(
+                mean.shape, device=mean.device, dtype=mean.dtype, generator=generator
+            ) * self.stddev()
             mean = mean + noise
         # never emit a non-finite action: a poisoned network would otherwise
         # drive PhysX with NaN and detonate the shared scene (audit finding).
@@ -412,6 +421,9 @@ class DrQV2Agent:
         discount = torch.as_tensor(batch.discount, device=dev).unsqueeze(-1)
 
         batch_rows = int(proprio.shape[0])
+        ferry_mask = stage_d_ferry
+        if stage_d_ferry and getattr(batch, "ferry_eligible", None) is not None:
+            ferry_mask = torch.as_tensor(batch.ferry_eligible, dtype=torch.bool, device=dev)
         if actor_mask is None:
             actor_rows_mask = torch.ones(batch_rows, dtype=torch.bool, device=dev)
         else:
@@ -444,6 +456,8 @@ class DrQV2Agent:
                 "actor_rows": 0.0,
                 "critic_rows": 0.0,
                 "no_critic_rows": 1.0,
+                "critic_applied": 0.0,
+                "actor_applied": 0.0,
                 "skipped": float(self.skipped_updates),
             }
 
@@ -463,7 +477,7 @@ class DrQV2Agent:
                 next_action,
                 next_proprio,
                 intake_during_return=intake_during_return,
-                stage_d_ferry=stage_d_ferry,
+                stage_d_ferry=ferry_mask,
             )
             tq1, tq2 = self.critic_target(next_feat, next_proprio, next_privileged, next_action)
             target_q = reward + discount * torch.min(tq1, tq2)
@@ -483,8 +497,10 @@ class DrQV2Agent:
             self.skipped_updates += 1
             return {
                 "critic_loss": float("nan"),
-                "actor_rows": float(actor_rows),
+                "actor_rows": 0.0,
                 "critic_rows": float(critic_rows),
+                "critic_applied": 0.0,
+                "actor_applied": 0.0,
                 "skipped": float(self.skipped_updates),
             }
         if not freeze_encoder:
@@ -502,8 +518,10 @@ class DrQV2Agent:
             self.skipped_updates += 1
             return {
                 "critic_loss": float(critic_loss.item()),
-                "actor_rows": float(actor_rows),
+                "actor_rows": 0.0,
                 "critic_rows": float(critic_rows),
+                "critic_applied": 0.0,
+                "actor_applied": 0.0,
                 "skipped": float(self.skipped_updates),
             }
         self.critic_opt.step()
@@ -512,6 +530,8 @@ class DrQV2Agent:
 
         # ---- actor: TD3+BC anchor on detached features ----
         actor_metrics: dict[str, float] = {
+            "critic_applied": 1.0,
+            "actor_applied": 0.0,
             "actor_rows": float(actor_rows),
             "critic_rows": float(critic_rows),
         }
@@ -519,6 +539,7 @@ class DrQV2Agent:
             feat_det = feat.detach()[actor_rows_mask]
             actor_proprio = proprio[actor_rows_mask]
             actor_privileged = privileged[actor_rows_mask]
+            actor_ferry = ferry_mask[actor_rows_mask] if torch.is_tensor(ferry_mask) else ferry_mask
             pi_s = self.actor(feat_det, actor_proprio)             # deterministic policy action
             # Target-policy smoothing on the actor-Q action, matching the proven base
             # update() (drqv2.py:222-228). Optimizing Q of the BARE deterministic
@@ -537,7 +558,7 @@ class DrQV2Agent:
                 pi_sampled,
                 actor_proprio,
                 intake_during_return=intake_during_return,
-                stage_d_ferry=stage_d_ferry,
+                stage_d_ferry=actor_ferry,
             )
             q1_pi_noisy, q2_pi_noisy = self.critic(
                 feat_det, actor_proprio, actor_privileged, pi_sampled
@@ -553,7 +574,7 @@ class DrQV2Agent:
                     pi_s,
                     actor_proprio,
                     intake_during_return=intake_during_return,
-                    stage_d_ferry=stage_d_ferry,
+                    stage_d_ferry=actor_ferry,
                 )
                 q1_pi_center, q2_pi_center = self.critic(
                     feat_det, actor_proprio, actor_privileged, pi_center

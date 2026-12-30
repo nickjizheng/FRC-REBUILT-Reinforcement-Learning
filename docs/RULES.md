@@ -3,8 +3,8 @@
 `src/frc_rebuilt/rules.py` is the simulator's single source of truth for the
 official match clock, HUB state, FUEL staging, and the main field/game-piece
 dimensions. SI values are derived from the source-unit dimensions in the
-manual. The official CAD—not the rounded manual dimensions—remains the source
-of truth for detailed collision meshes.
+manual. The [welded field importer](FIELD.md) builds the local collision
+meshes from FIRST's STEP file.
 
 ## Match clock and HUB state
 
@@ -25,9 +25,8 @@ The alliance that scores more FUEL in AUTO has its own HUB inactive in shift
 selects the order. `select_first_inactive_alliance(..., seed=...)` preserves
 that random behavior while making RL episodes reproducible.
 
-HUB lighting uses the four exact Lit/Unlit bar meshes extracted from the source
-simulator's
-`level74`, at their original positions and colors. During a MATCH, active HUBS
+HUB lighting uses each HUB's four CAD diffusers in the welded scene. The
+legacy scene retains its original light bars. During a MATCH, active HUBS
 show their ALLIANCE color at full brightness; the HUB that will rest first gets
 an ALLIANCE-color/white chase during the TRANSITION SHIFT; lights pulse for the
 3 seconds before a deactivation (and before the final buzzer); inactive HUBS
@@ -50,8 +49,9 @@ The official nominal total is 504 FUEL:
 
 The manual allows the neutral-zone count to fluctuate by approximately ±24
 and allows an increase to as many as 600 total at District Championship and/or
-FIRST Championship events. The simulator's standard episode uses the nominal
-504 and all 48 legal preloads unless its scenario overrides that choice.
+FIRST Championship events. The full welded template has 504 bodies.
+Unused preloads remain in the neutral zone. Reduced training templates and
+the older 456-body field represent different starting distributions.
 
 Official FUEL is a 5.91 in (15.0 cm) diameter high-density foam ball weighing
 0.448–0.500 lb (approximately 0.203–0.227 kg). Physics uses the midpoint mass
@@ -65,11 +65,13 @@ The official nominal carpet boundary is 651.2 by 317.7 in (16.54048 by
 8.06958 m). It contains two HUBS, four BUMPS, four TRENCHES, two DEPOTS, two
 OUTPOSTS, and two TOWERS. Key constants in the module include:
 
-- HUB: 47 by 47 in footprint, centered 158.6 in from its ALLIANCE WALL; 41.7 in
-  hexagonal opening with its front edge 72 in above carpet; four return exits.
+- The HUB has a 47 by 47 in footprint. Its nearest face is about 158.6 in
+  from the ALLIANCE WALL. The hexagonal opening spans 41.7 in across the
+  flats and stands 72 in above the carpet. There are four return exits.
 - BUMP: 73.0 by 44.4 by 6.513 in, with 15-degree ramps.
 - TRENCH: 65.65 by 47.0 by 40.25 in, with a 50.34 by 22.25 in clear opening.
-- 32 AprilTags from the 36h11 family, each 8.125 in square.
+- The 32 AprilTags use family 36h11, with a 6.5 in black square and a white
+  margin. The nominal marker with the minimum margin is 8.125 in square.
 
 Source: FIRST, [2026 REBUILT Game Manual](https://firstfrc.blob.core.windows.net/frc2026/Manual/HTML/2026GameManual.htm), sections 5.2–5.11. The manual identifies the official CAD as the exact geometric representation.
 

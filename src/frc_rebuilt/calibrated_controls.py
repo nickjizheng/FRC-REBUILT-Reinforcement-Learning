@@ -1,8 +1,8 @@
 """Competition robot shooter, swerve, and moving-shot control math for Isaac.
 
-Values are generated from the local FRC sources by
-``tools/import_robot_controls.py``.  This module works without WPILib so the
-same calculations can be tested and called by the live simulator.
+The original calibration comes from local FRC sources via
+``tools/import_robot_controls.py``. A separate curve drives the physical
+rollers in Isaac. Both can be tested without WPILib.
 """
 from __future__ import annotations
 
@@ -13,8 +13,35 @@ from pathlib import Path
 
 import numpy as np
 
+from frc_rebuilt.rollers import (
+    DRUM_RADIUS,
+    GUIDE_BASE_MPS,
+    GUIDE_STREAM_MPS,
+    SUSTAINED_SPEED_TRIM_MPS,
+    surface_speed,
+)
+
 PROJECT = Path(__file__).resolve().parents[2]
 SPEC_PATH = PROJECT / "assets" / "robot_runtime" / "control_spec.json"
+
+# Measured on the 240 Hz contact rig. Chassis-to-HUB range, nominal
+# drive speed before the surface-speed ratio, hood request, flight time.
+# The commanded speed is a wheel calibration input, never a ball velocity.
+# Near the mechanical stop range is controlled by wheel speed alone.
+_CONTACT = np.asarray([
+    (1.40, 5.57, 71., .70),
+    (1.65, 5.65, 71., .77),
+    (2.00, 5.87, 71., .88),
+    (2.46, 6.36, 71., 1.04),
+    (2.83, 6.76, 71., 1.15),
+    (3.00, 6.92, 70.5, 1.20),
+    (3.35, 7.13, 68., 1.20),
+    (3.50, 7.23, 67., 1.19),
+    (4.00, 7.40, 66., 1.22),
+    (4.30, 7.50, 63., 1.19),
+    (4.70, 7.62, 58., 1.12),
+    (5.70, 8.15, 55., 1.14),
+])
 
 
 def load_control_spec(path: Path = SPEC_PATH) -> dict:
@@ -31,6 +58,7 @@ class ShooterSetpoint:
     shot_yaw_rad: float
     flight_time_s: float
     clamped: bool
+    guide_mps: float = GUIDE_BASE_MPS
 
 
 def wrap_angle(angle: float) -> float:
@@ -57,6 +85,50 @@ class CalibratedRobotControl:
         pitch = float(np.interp(bounded, self.distance_m, self.pitch_deg))
         motor = float(np.interp(speed, self.motor_speed_axis, self.motor_target_rps))
         return speed, pitch, motor, bounded != value
+
+    def solve_contact_shot(
+        self, robot_xy, robot_velocity_xy, hub_xy, *, sustained: bool = False
+    ) -> ShooterSetpoint:
+        """Aim the physical rollers. The original team's lookup remains available separately."""
+        delta = np.asarray(hub_xy, dtype=float) - robot_xy
+        distance = math.hypot(*delta)
+        lead = delta
+        speed_xy = math.hypot(*robot_velocity_xy)
+        # Recoil from the first row must not steer the remaining volley.
+        if speed_xy > .05:
+            velocity = np.asarray(robot_velocity_xy) * min(1., (speed_xy - .05) / .10)
+            for _ in range(2):
+                flight = np.interp(math.hypot(*lead), _CONTACT[:, 0], _CONTACT[:, 3])
+                lead = delta - velocity * (flight + .10)  # feed to release, then flight
+        reach = math.hypot(*lead)
+        speed, pitch, flight = (
+            float(np.interp(reach, _CONTACT[:, 0], column)) for column in _CONTACT.T[1:]
+        )
+        # Like 1678's tunnel map, use the same velocity-compensated range
+        # as the hood and drum. Both endpoints were tuned on our contact rig.
+        # A faster first row benefits the flatter long shots. Once the
+        # packed rows clear, the remaining balls need the faster guides.
+        if sustained:
+            guide_mps = GUIDE_STREAM_MPS
+            speed -= SUSTAINED_SPEED_TRIM_MPS
+        else:
+            blend = max(0., min(1., (reach - 3.35) / (3.50 - 3.35)))
+            guide_mps = GUIDE_BASE_MPS + blend * (GUIDE_STREAM_MPS - GUIDE_BASE_MPS)
+            speed -= .10 * blend
+        # The revised feeder has a long landing group as the hood leaves
+        # the upper stop and another around 4.4 m. Trim the motor command
+        # continuously across those bands for both first and later rows.
+        speed += float(np.interp(
+            reach, [2.98, 3.15, 3.40, 3.65, 4.16, 4.40, 4.70],
+            [0., -.08, -.07, 0., 0., -.12, 0.],
+        ))
+        bearing = math.atan2(lead[1], lead[0])
+        return ShooterSetpoint(
+            distance_m=distance, exit_speed_mps=speed, pitch_deg=pitch, guide_mps=guide_mps,
+            motor_target_rps=surface_speed(speed) / (math.tau * DRUM_RADIUS),
+            chassis_yaw_rad=wrap_angle(bearing - self.mount_yaw_rad), shot_yaw_rad=bearing,
+            flight_time_s=flight, clamped=not (_CONTACT[0, 0] <= reach <= _CONTACT[-1, 0]),
+        )
 
     def solve_shot(
         self,

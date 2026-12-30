@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>FRC · Alliance training</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/dashboard.css">
+<link rel="stylesheet" href="/team.css">
+<script src="/dashboard.js" defer></script>
+<script src="/team.js" defer></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg width="35" height="29" viewBox="0 0 35 29" fill="currentColor" aria-hidden="true"><path d="M0 27 11 2h22l-3 7H16L8 27zm12 0 6-14h11l-3 7h-4l-3 7z"/></svg><b>FRC</b><span>Training monitor</span></div>
+  <nav class="modeSwitch" aria-label="Training run"><a href="/">Solo</a><a href="/team" aria-current="page">Alliance</a></nav>
+  <div class="sync"><span id="state" class="state">Connecting</span><time id="stamp"></time>
+    <button id="hold" title="Pause dashboard updates only" aria-pressed="false" aria-label="Pause view"><svg viewBox="0 0 20 20"><path d="M6 4v12M14 4v12"/></svg><span>Pause view</span></button>
+  </div>
+</div></header>
+<main class="wrap">
+  <section class="run" aria-label="Alliance training progress">
+    <div><div class="title"><h1 id="matchName">Alliance</h1><span class="tag" id="mode">PPO</span></div>
+      <div id="context" class="sub">Waiting for the trainer</div>
+      <div id="split" class="sub" hidden></div></div>
+    <div class="clock"><div><span>Match clock</span><b id="elapsed">0:00</b><span> / 2:40</span></div><progress id="clock" max="159.9" value="0"></progress></div>
+    <div class="meta"><div><span>Team score</span><strong id="score">—</strong></div><div><span>On board</span><strong id="onboard">—</strong></div><div><span id="thirdLabel">Sim speed</span><strong id="third">—</strong></div></div>
+  </section>
+  <section class="setup" id="setup" aria-label="Match configuration" hidden>
+    <div>Shooter <strong id="shotSetup"></strong></div>
+    <div>Hopper size <strong id="hopperSetup"></strong></div>
+    <div>FUEL compression <strong id="fuelSetup"></strong></div>
+    <div id="autoAccuracy" hidden>AUTO scored <strong id="autoRatio"></strong></div>
+  </section>
+  <div role="status" id="notice" hidden></div>
+  <div class="alliance">
+    <section class="panel shared">
+      <div class="panelhead"><h2>Shared field</h2><span class="tag" id="feed">Blue HUB</span></div>
+      <div class="map"><canvas id="fieldMap" aria-label="Robot locations and recent paths with blue alliance on the left"></canvas></div>
+      <div id="scrub" hidden>
+        <button id="play">Play</button><input id="seek" type="range" min="0" max="1599" step="1" value="0" aria-label="Match replay time">
+        <select id="rate" aria-label="Replay speed"><option>1×</option><option>2×</option><option selected>4×</option><option>8×</option></select>
+        <button id="back">Back to live</button>
+      </div>
+      <div class="caption" id="fieldNote">Positions update every simulated second</div>
+    </section>
+    <section class="panel lineup">
+      <div class="panelhead"><h2>Robots</h2><span class="sub" id="rig"></span></div>
+      <div id="robots"></div>
+      <div class="caption" id="vision">Each robot fuses its own four cameras and receives teammate positions.</div>
+    </section>
+    <section class="panel records">
+      <div class="panelhead"><h2>Full matches</h2><span class="sub" id="completed"></span></div>
+      <div class="scroll" id="records"></div>
+      <div class="caption" id="replayHelp">Select a match to replay all routes.</div>
+    </section>
+    <section class="panel ferry">
+      <div class="panelhead"><h2>Ferrying</h2><span class="sub" id="scopeNote">Current match</span></div>
+      <div class="totals" id="counts"></div>
+      <div id="passStats"></div>
+      <div class="caption" id="creditNote"></div>
+    </section>
+  </div>
+  <footer><span id="health"></span><span id="training"></span></footer>
+</main>
+</body>
+</html>

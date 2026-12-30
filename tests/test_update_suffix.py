@@ -211,7 +211,23 @@ def test_nan_batch_is_skipped_and_weights_stay_finite():
     skipped_before = ag.skipped_updates
     out = ag.update_suffix(_batch(cfg, seed=0, bad=True), a_obs, a_pro, a_act, alpha=1.0)
     assert np.isnan(out["critic_loss"]) and out["skipped"] == skipped_before + 1
+    assert out["critic_applied"] == out["actor_applied"] == 0
+    assert ag.train_steps == 0
     assert ag.weights_finite(), "a NaN suffix batch poisoned the weights"
+
+
+def test_critic_and_actor_report_independent_optimizer_steps():
+    ag = _agent()
+    obs, pro, act = _anchor(ag.cfg)
+    act[0, 0] = np.nan
+    result = ag.update_suffix(_batch(ag.cfg), obs, pro, act, alpha=1.0)
+    assert result["critic_applied"] == 1
+    assert result["actor_applied"] == 0
+    assert ag.train_steps == 1 and ag.skipped_updates == 1
+    assert ag.critic_opt.state and not ag.actor_opt.state
+    result = ag.update_suffix(_batch(ag.cfg), *_anchor(ag.cfg), alpha=1.0)
+    assert result["critic_applied"] == result["actor_applied"] == 1
+    assert ag.train_steps == 2 and ag.skipped_updates == 1
 
 
 def test_actor_mask_keeps_first_rows_out_of_suffix_critic():
@@ -292,6 +308,32 @@ def test_stagec_torch_return_intake_is_opt_in_and_matches_numpy_contract():
 
     enabled.sum().backward()
     assert proposed.grad[3, 3] == 0.0
+
+
+def test_mixed_stage_d_and_skill_streams_keep_distinct_ferry_masks(monkeypatch):
+    agent = DrQV2Agent(DrQConfig(device="cpu", proprio_dim=30))
+    batch = _batch(agent.cfg)
+    batch.ferry_eligible = np.array([True, False, True, False])
+    for pro in (batch.proprio, batch.next_proprio):
+        pro[:, 22:27] = 0
+        pro[:, 25] = 1
+    seen = []
+    original = drqv2_module._stagec_v2_executed_action_policy_torch
+
+    def recording_policy(actions, pro, **kwargs):
+        result = original(actions, pro, **kwargs)
+        enabled = kwargs["stage_d_ferry"]
+        seen.append(enabled.tolist())
+        assert torch.equal(result[enabled, 6], actions[enabled, 6])
+        assert (result[~enabled, 6] == -1).all()
+        return result
+
+    monkeypatch.setattr(drqv2_module, "_stagec_v2_executed_action_policy_torch", recording_policy)
+    agent.update_suffix(
+        batch, *_anchor(agent.cfg), alpha=1.0, stage_d_ferry=True,
+        actor_mask=np.array([False, True, True, False]), actor_q_center_fraction=0.5,
+    )
+    assert seen == [[True, False, True, False], [False, True], [False, True]]
 
 
 def test_update_suffix_threads_return_intake_through_every_action_query(monkeypatch):

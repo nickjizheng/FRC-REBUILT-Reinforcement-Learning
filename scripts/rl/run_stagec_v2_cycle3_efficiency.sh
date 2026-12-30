@@ -11,7 +11,7 @@ CHAMPION=${1:?immutable first-cycle prefix checkpoint}
 RESUME=${2:?known-good Stage-C v2 checkpoint}
 ANCHOR_DIR=${3:?champion anchor directory}
 MINUTES=${4:-600}
-TEMPLATE=${5:-/root/frc-rl/assets/rl/env_template_200.usd}
+TEMPLATE=${5:-/root/frc-rl/assets/rl/env_template_contact.usd}
 RUN_ID=${STAGEC_V2_RUN_ID:-$(date +%Y%m%d_%H%M%S)}
 OUT=${6:-/root/autodl-tmp/runs/stagec_v2_cycle3_efficiency_${RUN_ID}}
 ROOT=${STAGEC_V2_ROOT:-/dev/shm/frc_stagec_v2_cycle3_efficiency_${RUN_ID}}
@@ -19,7 +19,7 @@ STOP=${STAGEC_V2_STOP:-/root/STOP_STAGEC_V2_CYCLE3_EFFICIENCY}
 RESET_SCHEDULES=${STAGEC_V2_RESET_SCHEDULES:-1}
 CODE_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DASHBOARD_RUNS=${STAGEC_V2_DASHBOARD_RUNS:-$CODE_ROOT/runs}
-CAMERA_RIG_REVISION=${STAGEC_V2_CAMERA_RIG_REVISION:-unversioned_front_center}
+CAMERA_RIG_REVISION=${STAGEC_V2_CAMERA_RIG_REVISION:-roller_clearance_v1}
 TRAIN_ENCODER=${STAGEC_V2_TRAIN_ENCODER:-0}
 ALLOW_CAMERA_RIG_MIGRATION=${STAGEC_V2_ALLOW_CAMERA_RIG_MIGRATION:-0}
 CAMERA_RIG_PARENT_REVISION=${STAGEC_V2_CAMERA_RIG_PARENT_REVISION:-unversioned_front_center}
@@ -269,7 +269,7 @@ case "$LEARNER_GPU" in
   0|1|2|3) ;;
   *) echo "STAGEC_V2_LEARNER_GPU must be 0, 1, 2, or 3" >&2; exit 2 ;;
 esac
-if [ "$ALLOW_CAMERA_RIG_MIGRATION" = "1" ]; then
+if [ "$ALLOW_CAMERA_RIG_MIGRATION" = "1" ] && [ "${STAGEC_V2_WARM_START_POLICY:-0}" != "1" ]; then
   if [ "$TRAIN_ENCODER" != "1" ] || [ "$RESET_SCHEDULES" != "1" ] || [ "$RESET_OPTIMIZER_STATE" != "1" ]; then
     echo "camera-rig migration requires encoder training and both schedule/optimizer resets" >&2
     exit 2
@@ -380,6 +380,10 @@ done
 
 launch_learner() {
   local resume="$RESUME"
+  local transfer_flag=""
+  if [ "${STAGEC_V2_WARM_START_POLICY:-0}" = "1" ]; then
+    transfer_flag="--warm-start-policy"
+  fi
   local reset_flag=""
   local migration_flag="--allow-route-efficiency-revision-migration"
   local target_migration_flag=""
@@ -416,6 +420,7 @@ launch_learner() {
   fi
   if [ "$FREEZE_COLLECTOR_WEIGHTS" != "1" ] && [ -s "$OUT/latest.pt" ]; then
     resume="$OUT/latest.pt"
+    transfer_flag=""
     reset_flag=""
     migration_flag=""
     target_migration_flag=""
@@ -430,7 +435,7 @@ launch_learner() {
   CUDA_VISIBLE_DEVICES=$LEARNER_GPU setsid python scripts/rl/learner_cycle_v2.py \
     --root "$ROOT" --num-collectors "$NCOLL" --collector-envs 2 \
     --stream-groups "$STREAM_GROUPS" --group-weights "$GROUP_WEIGHTS" \
-    --resume "$resume" --prefix-checkpoint "$CHAMPION" \
+    --resume "$resume" $transfer_flag --prefix-checkpoint "$CHAMPION" \
     --camera-rig-revision "$CAMERA_RIG_REVISION" \
     --template-sha256 "$TEMPLATE_SHA256" $TRAIN_ENCODER_FLAG \
     $camera_migration_flag \

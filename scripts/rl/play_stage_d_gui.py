@@ -11,7 +11,7 @@ A Stage-D policy is different in three ways, all handled here:
      The prefix is fed pin_prefix_view() (its Stage-C 90 s clock and constant
      hub-eligibility restored); the suffix sees the true Stage-D values.
   3. STAGE-D MATCH CLOCK -- proprio idx 12 carries real blue-hub eligibility
-     (blackout windows), and the episode is the full 160 s / 456-ball match.
+     (blackout windows), and the episode is the full 160 s match.
 
 The cycle FSM is the SAME CycleV2State the trainer uses (pure Python, no Isaac
 dependency), advanced once per policy tick from controller state.  Score events
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -42,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 # reader, readiness gate.  Only the observation and action policy change.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import play_full_gui as base  # noqa: E402
+from frc_rebuilt.rules import OFFICIAL_MATCH_FUEL
 
 
 class _StageD:
@@ -209,11 +211,13 @@ def _patched_update(
 
     st.calls += 1
 
-    frames, min_std = base._read_frames()
+    if not st.ready or st.calls % 3 == 1:
+        frames, min_std = base._read_frames()
     if not st.ready:
-        if min_std > 1.0:
+        if frames is not None:
             st.ready = True
             print(f"STAGE_D_GUI_CAMERAS_READY call={st.calls} std={min_std:.1f}", flush=True)
+            st.calls = 1
         else:
             st.black_calls += 1
             if st.black_calls > 150 and not st.warned_black:
@@ -309,7 +313,7 @@ def main() -> None:
     ap.add_argument("--checkpoint", required=True, help="Stage-D suffix policy (.pt, 30-D)")
     ap.add_argument("--prefix-checkpoint", required=True, help="frozen Stage-C prefix (.pt, 22-D)")
     ap.add_argument("--episode-len-s", type=float, default=160.0)
-    ap.add_argument("--max-fuel", type=int, default=456)
+    ap.add_argument("--max-fuel", type=int, default=OFFICIAL_MATCH_FUEL)
     ap.add_argument("--target-load", type=int, default=15)
     ap.add_argument("--chamber-capacity", type=int, default=60)
     ap.add_argument("--max-dump-ticks", type=int, default=180)
@@ -340,6 +344,7 @@ def main() -> None:
         "--gui-camera-views", str(args.gui_camera_views),
         "--gui-render-hz", str(args.gui_render_hz),
     ]
+    os.environ["FRC_FEED_CAMERAS"] = "1"
     scene.main()
 
 

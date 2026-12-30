@@ -160,6 +160,7 @@ class CycleV2Config:
     home_enter: float = -3.05
     away_enter: float = -2.50
     home_is_lower: bool = True
+    sustained_collection: bool = False
 
     def __post_init__(self) -> None:
         if self.target_load <= 0:
@@ -354,6 +355,7 @@ class CycleV2State:
     # +10 entitlement until their first score event, even if projectile flight
     # lag makes them land after the repeat-cycle latch flips.
     protected_first_ids: set[int] = field(init=False, default_factory=set)
+    collected_since_score: set[int] = field(init=False, default_factory=set)
     prev_magazine: frozenset[int] = field(init=False, default_factory=frozenset)
     step_count: int = field(init=False, default=0)
     phase_started_step: int = field(init=False, default=0)
@@ -412,6 +414,7 @@ class CycleV2State:
             set(initial_magazine) if phase is CyclePhase.FIRST_CYCLE else set()
         )
         self.prev_magazine = initial_magazine
+        self.collected_since_score = set(initial_magazine)
         self.step_count = 0
         self.phase_started_step = 0
         self.cycle_started_step = 0
@@ -493,6 +496,7 @@ class CycleV2State:
         magazine = frozenset(magazine_ordered)
         score_events = tuple(int(i) for i in score_event_ids)
         collected = self._new_magazine_ids(magazine_ordered)
+        self.collected_since_score.update(collected)
         self.step_count += 1
         self.region = self._classify_position(position, self.region)
         milestones: list[MilestoneEvent] = []
@@ -528,7 +532,8 @@ class CycleV2State:
                 self._set_phase(CyclePhase.COLLECT)
 
             qualified_load = len(self.qualified_ids.intersection(magazine))
-            if self.phase is CyclePhase.COLLECT and qualified_load >= self.config.target_load:
+            if (self.phase is CyclePhase.COLLECT and not self.config.sustained_collection
+                    and qualified_load >= self.config.target_load):
                 self._emit_once(Milestone.TARGET_LOAD, milestones)
                 preferred_reached = (
                     self.config.preferred_load <= self.config.target_load
@@ -582,6 +587,7 @@ class CycleV2State:
             # (the default), so the ordinary cross-field cycle is untouched.
             if (
                 owncourt_score_ready
+                and not self.config.sustained_collection
                 and self.phase in (CyclePhase.LEAVE, CyclePhase.COLLECT)
                 and self.region is FieldRegion.HOME
                 and qualified_load > 0
@@ -616,6 +622,7 @@ class CycleV2State:
         unqualified_score_events = 0
         was_latched = self.latched
         for ball_id in score_events:
+            self.collected_since_score.discard(ball_id)
             if not was_latched:
                 score_reward += self.config.full_score_reward
                 full_score_events += 1
@@ -681,9 +688,15 @@ class CycleV2State:
 
         self._maybe_emit_dump_success(milestones)
 
+        qualified_load = len(self.qualified_ids.intersection(magazine))
+        if self.config.sustained_collection:
+            # Charge back spilled fuel until re-entry. At 10 Hz, retaining
+            # one ball for 20 s adds 1.0 to its 1.5 net pickup reward.
+            previous_load = len(self.qualified_ids.intersection(self.prev_magazine))
+            collect_reward = (self.config.qualified_collect_reward
+                              * (qualified_load - previous_load) + .005 * qualified_load)
         self.prev_magazine = magazine
         self.last_score = int(score)
-        qualified_load = len(self.qualified_ids.intersection(magazine))
         features = self.feature_vector(magazine, time_remaining=time_remaining)
         result = CycleV2Step(
             reward=score_reward + collect_reward,
@@ -803,13 +816,14 @@ class CycleV2State:
         )
 
     def _new_magazine_ids(self, magazine_ordered: tuple[int, ...]) -> tuple[int, ...]:
-        """Set difference while retaining stable caller order and unique IDs."""
+        """A spill and re-entry cannot earn another pickup before a score."""
 
         seen: set[int] = set()
         return tuple(
             ball_id
             for ball_id in magazine_ordered
             if ball_id not in self.prev_magazine
+            and ball_id not in self.collected_since_score
             and ball_id not in seen
             and not seen.add(ball_id)
         )

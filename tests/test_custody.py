@@ -67,6 +67,17 @@ def test_rho_one_reproduces_raw_reward():
     assert collect_custody([1, 2, 3], s, WC, 1.0) == 3 * WC
 
 
+def test_spill_does_not_reissue_collect_reward_until_scored():
+    s = CustodyState()
+    s.reset([2])
+    assert collect_custody([2, 3], s, WC, RC) == WC
+    collect_custody([], s, WC, RC)
+    assert collect_custody([2, 3], s, WC, RC) == 0
+    collect_custody([], s, WC, RC)
+    score_custody([3], s, WS, RS)
+    assert collect_custody([2, 3], s, WC, RC) == WC * RC
+
+
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-q"]))

@@ -1,6 +1,6 @@
 [project]
 name = "frc-robot-rl"
-version = "1.0.0"
+version = "1.1.0"
 requires-python = ">=3.11"
 dependencies = ["numpy"]
 license = { text = "MIT" }
@@ -9,6 +9,9 @@ license = { text = "MIT" }
 test = [
     "psutil>=5.9,<8",
     "pytest>=8,<9",
+    "torch>=2.6,<3",
+    "Pillow>=10",
+    "imageio-ffmpeg>=0.5",
 ]
 
 [tool.pytest.ini_options]

@@ -27,6 +27,8 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import numpy as np
 
+from frc_rebuilt.rl.camera import to_policy_frames
+
 
 # One named, versioned contract per curriculum stage. Stage C is reproducible
 # from `--stage C` alone -> run_config.json records "C", not "B + hand flags".
@@ -45,20 +47,11 @@ STAGE_C_CONFIG = {
 }
 
 
-def to_policy_frames(rgb: np.ndarray) -> np.ndarray:
-    """(N, C_cam, 360, 640, 3) uint8 -> (N, 9, 90, 160) uint8 (4x downsample)."""
-    small = rgb[:, :, ::4, ::4, :]                       # (N, cams, 90, 160, 3)
-    n, cams, h, w, c = small.shape
-    return (
-        small.transpose(0, 1, 4, 2, 3).reshape(n, cams * c, h, w).copy()
-    )
-
-
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--num-envs", type=int, default=2)
     ap.add_argument("--minutes", type=float, default=20.0)
-    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_32.usd"))
+    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"))
     ap.add_argument(
         "--replay-capacity",
         type=int,
@@ -205,8 +198,9 @@ def main() -> None:
     )
 
     from isaacsim import SimulationApp
+    from frc_rebuilt.rl.camera import CAMERA_KIT_ARGS
 
-    app = SimulationApp({"headless": True})
+    app = SimulationApp({"headless": True, "extra_args": list(CAMERA_KIT_ARGS)})
     try:
         import torch
 

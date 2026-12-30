@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PhysX acceptance for robot field-centric teleop and FRC-style intake."""
+"""Check field-centric swerve, powered pickup and bump retention in PhysX."""
 from __future__ import annotations
 
 import json
@@ -13,6 +13,133 @@ import numpy as np
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "src"))
 
+from frc_rebuilt.competition_robot import (
+    DRIVER_CONTROL_DT_S, FRC_PRELOAD_COUNT, ROBOT_ROOT_PATH, CompetitionRobotController,
+)
+from frc_rebuilt.robot_model import quat_wxyz_to_matrix
+from frc_rebuilt.rollers import PHYSICS_HZ
+from frc_rebuilt.rules import FUEL_RADIUS_M
+
+CONTROL_HZ = round(1 / DRIVER_CONTROL_DT_S)
+SUBSTEPS = round(PHYSICS_HZ * DRIVER_CONTROL_DT_S)
+
+
+def carpet_layout(xy):
+    """Reject overlapping test fixtures before touching the physics scene."""
+    xy = np.asarray(xy, np.float32).reshape(-1, 2)
+    d = np.linalg.norm(xy[:, None] - xy[None, :], axis=2)
+    np.fill_diagonal(d, np.inf)
+    if not np.isfinite(xy).all() or np.any(d < 2 * FUEL_RADIUS_M + .005):
+        raise ValueError("Invalid or overlapping FUEL rows")
+    return np.column_stack((xy, np.full(len(xy), FUEL_RADIUS_M + .002, np.float32)))
+
+
+def parked_row(count):
+    # Flat neutral carpet well away from both field-centric drive tests.
+    return [(-2.50, -2.0 + i * .20) for i in range(count)]
+
+
+class ValidationRig:
+    """Shared driver and sensor cadence for the drive, fill and trench checks."""
+
+    def __init__(self, count):
+        import omni.usd
+        from pxr import Gf
+        from isaacsim.core.api import SimulationContext
+        from isaacsim.core.prims import RigidPrim, SingleArticulation
+        from frc_rebuilt.isaac_scene import SceneBuilder
+
+        if SUBSTEPS * CONTROL_HZ != PHYSICS_HZ:
+            raise ValueError("Validation requires an integral number of physics steps per command")
+        context = omni.usd.get_context()
+        context.new_stage()
+        stage = context.get_stage()
+        self.stats = SceneBuilder(stage, max_fuel=count, articulated_robot=True).build()
+        # The scene's usual trench spawn expects a compact robot. Start clear of
+        # the roof during sim.reset(), before any joint targets can be applied.
+        root = stage.GetPrimAtPath(ROBOT_ROOT_PATH)
+        root.GetAttribute("xformOp:translate").Set(Gf.Vec3d(1.52, -5.55, .02))
+        root.GetAttribute("xformOp:orient").Set(Gf.Quatf(1., 0., 0., 0.))
+        self.sim = SimulationContext(
+            physics_dt=1 / PHYSICS_HZ, rendering_dt=1 / 60, stage_units_in_meters=1.0
+        )
+        self.sim.reset()
+        self.fuel = RigidPrim("/World/Fuel/Fuel_.*", reset_xform_properties=False)
+        self.fuel.initialize()
+        self.robot = SingleArticulation(ROBOT_ROOT_PATH)
+        self.robot.initialize()
+        self.controller = CompetitionRobotController()
+        self.controller.initialize(self.robot)
+
+    def reset(self, x, y, yaw, xy, *, preload=False):
+        """Place all bodies once per trial. No FUEL pose writes during a run."""
+        positions = carpet_layout(xy)
+        if len(positions) != self.fuel.count:
+            raise ValueError("Provide one floor position per FUEL body")
+        if np.any(np.linalg.norm(positions[:, :2] - [x, y], axis=1) < .85):
+            raise ValueError("Floor FUEL too close to the robot at reset")
+        self.fuel.set_world_poses(positions=positions)
+        self.fuel.set_linear_velocities(np.zeros_like(positions))
+        self.fuel.set_angular_velocities(np.zeros_like(positions))
+        self.robot.set_world_pose(
+            position=np.array([x, y, .02], np.float32),
+            orientation=np.array([math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)], np.float32),
+        )
+        self.robot.set_joint_positions(np.zeros(len(self.robot.dof_names), np.float32))
+        self.robot.set_joint_velocities(np.zeros(len(self.robot.dof_names), np.float32))
+        self.robot.set_linear_velocity(np.zeros(3, np.float32))
+        self.robot.set_angular_velocity(np.zeros(3, np.float32))
+        self.controller.reset_match_state()
+        self.controller.snap_storage_state(True)
+        self.controller.intake_on = False
+        if preload:
+            # Use precisely the competition reset positions for the eight
+            # starting balls. No extra bodies get placed in the hopper.
+            self.controller.preload(self.fuel, FRC_PRELOAD_COUNT)
+        for _ in range(CONTROL_HZ):
+            self.tick()
+
+    def tick(self, forward=0., strafe=0., *, turn=0., before_physics=None):
+        c = self.controller
+        c.step_mechanisms(DRIVER_CONTROL_DT_S)
+        c.drive(forward, turn, strafe)
+        c.step_intake(self.fuel, set(), dt_s=DRIVER_CONTROL_DT_S)
+        # Match teleop standby on every non-shooting tick, including pickup.
+        state = c.update(self.fuel, self.sim.current_time, allow_drive=False)
+        if state["feeding"] or state["fired_indices"]:
+            raise RuntimeError(f"Unrequested feed or launch while driving: {state}")
+        if before_physics is not None:
+            before_physics(self)
+        for _ in range(SUBSTEPS):
+            self.sim.step(render=False)
+        c.sync_magazine(self.fuel)
+        if c.shots_fired:
+            raise RuntimeError("Unrequested muzzle crossing while driving")
+        p, q = c.chassis_pose()
+        if not (np.isfinite(p).all() and np.isfinite(q).all()):
+            raise RuntimeError("Non-finite chassis pose")
+        return p, q
+
+    def local_balls(self):
+        poses, _ = self.fuel.get_world_poses()
+        p, q = self.controller.chassis_pose()
+        local = (np.asarray(poses) - p) @ quat_wxyz_to_matrix(q)
+        if not np.isfinite(local).all():
+            raise RuntimeError("Non-finite FUEL pose")
+        return local
+
+    def finish(self, name, result):
+        self.sim.stop()
+        result.update(physics_hz=PHYSICS_HZ, control_hz=CONTROL_HZ,
+                      physics_contract=self.stats["physics_contract"],
+                      first_welded_field=bool(self.stats["first_welded_field"]))
+        output = PROJECT / "runs" / f"robot_{name}_validation.json"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
+        print(f"CompetitionRobot_{name.upper()} " + json.dumps(result), flush=True)
+        if not result["passed"]:
+            raise RuntimeError(f"Robot {name} acceptance failed. See {output}")
+
 
 def main() -> None:
     os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
@@ -21,183 +148,67 @@ def main() -> None:
 
     app = SimulationApp({"headless": True})
     try:
-        import omni.usd
-        from isaacsim.core.api import SimulationContext
-        from isaacsim.core.prims import RigidPrim, SingleArticulation
+        rig = ValidationRig(FRC_PRELOAD_COUNT)
+        c = rig.controller
+        parking = parked_row(FRC_PRELOAD_COUNT)
 
-        from frc_rebuilt.isaac_scene import SceneBuilder
-        from frc_rebuilt.competition_robot import (
-            HOPPER_MAX_LOCAL,
-            HOPPER_MIN_LOCAL,
-            INTAKE_CENTER_LOCAL,
-            ROBOT_ROOT_PATH,
-            FRC_PRELOAD_COUNT,
-            CompetitionRobotController,
-        )
-        from frc_rebuilt.robot_model import quat_wxyz_to_matrix
+        def displacement(yaw, forward, strafe):
+            rig.reset(0., 0., yaw, parking)
+            start, _ = c.chassis_pose()
+            for _ in range(CONTROL_HZ):
+                end, _ = rig.tick(forward, strafe)
+            return end - start
 
-        context = omni.usd.get_context()
-        context.new_stage()
-        SceneBuilder(context.get_stage(), max_fuel=32, articulated_robot=True).build()
-        fuel = RigidPrim("/World/Fuel/Fuel_.*", reset_xform_properties=False)
-        sim = SimulationContext(physics_dt=1 / 120, rendering_dt=1 / 60, stage_units_in_meters=1.0)
-        sim.reset()
-        fuel.initialize()
-        robot = SingleArticulation(ROBOT_ROOT_PATH)
-        robot.initialize()
-        controller = CompetitionRobotController()
-        controller.initialize(robot)
-        controller.preload(fuel, FRC_PRELOAD_COUNT)
+        w = displacement(math.pi / 2, 1., 0.)
+        a = displacement(-math.pi / 3, 0., 1.)
 
-        def reset_robot(yaw: float, x: float = 0.0, y: float = 0.0) -> None:
-            robot.set_world_pose(
-                position=np.array([x, y, 0.03], np.float32),
-                orientation=np.array([math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)], np.float32),
-            )
-            robot.set_joint_velocities(np.zeros(len(robot.dof_names), np.float32))
-            robot.set_linear_velocity(np.zeros(3, np.float32))
-            robot.set_angular_velocity(np.zeros(3, np.float32))
-            controller._driver_field_velocity[:] = 0.0
-            controller._driver_omega = 0.0
-            for _ in range(30):
-                controller.drive_swerve(0, 0, 0)
-                sim.step(render=False)
-                controller.sync_magazine(fuel)
-
-        # At a 90 degree chassis heading, field-forward W must still move +X.
-        reset_robot(math.pi / 2)
-        start_w, _ = controller.chassis_pose()
-        for _ in range(180):
-            controller.drive(1.0, 0.0, 0.0)
-            sim.step(render=False)
-            controller.sync_magazine(fuel)
-        end_w, _ = controller.chassis_pose()
-
-        # A is field-left (+Y), also independent of chassis heading.
-        reset_robot(-math.pi / 3)
-        start_a, _ = controller.chassis_pose()
-        for _ in range(180):
-            controller.drive(0.0, 0.0, 1.0)
-            sim.step(render=False)
-            controller.sync_magazine(fuel)
-        end_a, _ = controller.chassis_pose()
-
-        # Put a loose ball at the actual +X intake mouth, then observe conveyor.
-        reset_robot(0.4)
-        robot_pos, robot_q = controller.chassis_pose()
-        intake_world = robot_pos + quat_wxyz_to_matrix(robot_q) @ INTAKE_CENTER_LOCAL
-        ball_index = FRC_PRELOAD_COUNT
-        idx = np.asarray([ball_index], np.int32)
-        fuel.set_world_poses(positions=intake_world[None, :], indices=idx)
-        fuel.set_linear_velocities(np.zeros((1, 3), np.float32), indices=idx)
-        controller.intake_on = True
-        observed: list[list[float]] = []
-        velocity_samples: list[dict[str, list[float]]] = []
-        # The collision-valid path now passes below the front board and then
-        # rises through the roller throat before indexing into the dynamic pile.
-        # Allow the same bounded re-routing window used by the full-capacity
-        # acceptance test.
-        for step in range(180):
-            controller.step_intake(fuel, set(), dt_s=1 / 30)
-            commanded = np.asarray(fuel.get_linear_velocities())[ball_index].tolist()
-            for _ in range(4):
-                sim.step(render=False)
-            after = np.asarray(fuel.get_linear_velocities())[ball_index].tolist()
-            poses, _ = fuel.get_world_poses()
-            observed.append(np.asarray(poses)[ball_index].tolist())
-            velocity_samples.append({"commanded": commanded, "after": after})
-            if ball_index in controller.magazine:
+        # Drive up to a stationary ball from outside the robot envelope.
+        yaw = .4
+        direction = np.array([math.cos(yaw), math.sin(yaw)])
+        rig.reset(0., 0., yaw, [direction * .95, *parking[1:]])
+        c.intake_on = True
+        samples = []
+        for _ in range(4 * CONTROL_HZ):
+            p, _ = c.chassis_pose()
+            command = direction * (.18 if p[:2] @ direction < .50 else 0.)
+            rig.tick(*command)
+            samples.append(rig.local_balls()[0].tolist())
+            if 0 in c.captured_indices:
                 break
-        intake_success = ball_index in controller.magazine
-        poses, _ = fuel.get_world_poses()
-        intake_robot_p, intake_robot_q = controller.chassis_pose()
-        intake_local = (
-            np.asarray(poses)[ball_index] - intake_robot_p
-        ) @ quat_wxyz_to_matrix(intake_robot_q)
-        intake_debug = {
-            "local_xyz": [float(value) for value in intake_local],
-            "magazine": list(controller.magazine),
-            "captured": sorted(controller.captured_indices),
-            "transit": {
-                str(index): waypoint
-                for index, waypoint in controller.intake_transit.items()
-            },
-            "release_target": {
-                str(index): [float(value) for value in target]
-                for index, target in controller.intake_release_target.items()
-            },
-        }
+        c.intake_on = False
+        for _ in range(CONTROL_HZ):
+            rig.tick()
+        intake_pass = 0 in c.captured_indices
 
-        # Cross the +X BUMP lane at full binary-key input, then brake.  The
-        # keyboard slew limiter and closed Weidai gate must prevent launch and
-        # retain all eight physical preloads.
-        reset_robot(0.0, x=1.52, y=-5.55)
-        controller.preload(fuel, FRC_PRELOAD_COUNT)
-        max_robot_z = -1e9
-        max_tilt_rad = 0.0
-        for _ in range(360):
-            controller.drive(0.0, 0.0, 1.0)
-            sim.step(render=False)
-            controller.sync_magazine(fuel)
-            p, q = controller.chassis_pose()
-            max_robot_z = max(max_robot_z, float(p[2]))
-            up_z = 1.0 - 2.0 * (float(q[1]) ** 2 + float(q[2]) ** 2)
-            max_tilt_rad = max(max_tilt_rad, math.acos(float(np.clip(up_z, -1.0, 1.0))))
-        for _ in range(120):
-            controller.drive(0.0, 0.0, 0.0)
-            sim.step(render=False)
-            controller.sync_magazine(fuel)
-        ball_poses, _ = fuel.get_world_poses()
-        robot_pos, robot_q = controller.chassis_pose()
-        local_balls = (np.asarray(ball_poses) - robot_pos) @ quat_wxyz_to_matrix(robot_q)
-        inside = np.all(
-            (local_balls >= HOPPER_MIN_LOCAL - 0.03)
-            & (local_balls <= HOPPER_MAX_LOCAL + 0.03),
-            axis=1,
-        )
-        inside_feeder = (
-            (local_balls[:, 0] >= -0.45)
-            & (local_balls[:, 0] <= -0.13)
-            & (np.abs(local_balls[:, 1]) <= 0.38)
-            & (local_balls[:, 2] >= 0.10)
-            & (local_balls[:, 2] <= 0.50)
-        )
-        inside |= inside_feeder
-        retained = sum(bool(inside[i]) for i in range(FRC_PRELOAD_COUNT))
-        stable_pass = max_robot_z < 0.65 and max_tilt_rad < math.radians(45)
-        retention_pass = retained == FRC_PRELOAD_COUNT
-
+        # Start a separate preloaded trial below the blue BUMP.
+        rig.reset(1.52, -5.55, 0., parking, preload=True)
+        max_z, max_tilt = -math.inf, 0.
+        crossed = False
+        for _ in range(6 * CONTROL_HZ):
+            p, q = rig.tick(strafe=1.)
+            max_z = max(max_z, float(p[2]))
+            max_tilt = max(max_tilt, math.acos(float(np.clip(
+                1 - 2 * (q[1] ** 2 + q[2] ** 2), -1., 1.
+            ))))
+            if p[1] > -2.45:
+                crossed = True
+                break
+        for _ in range(CONTROL_HZ):
+            rig.tick()
+        retained = len(set(range(FRC_PRELOAD_COUNT)) & c.captured_indices)
+        stable = max_z < .65 and max_tilt < math.radians(45)
         result = {
-            "w_field_displacement": (end_w - start_w).tolist(),
-            "a_field_displacement": (end_a - start_a).tolist(),
-            "w_pass": float(end_w[0] - start_w[0]) > 0.35,
-            "a_pass": float(end_a[1] - start_a[1]) > 0.35,
-            "intake_pass": intake_success,
-            "intake_debug": intake_debug,
-            "intake_samples": observed,
-            "intake_velocity_samples": velocity_samples,
-            "hopper": len(controller.magazine),
-            "transit": len(controller.intake_transit),
-            "bump_max_robot_z_m": max_robot_z,
-            "bump_max_tilt_deg": math.degrees(max_tilt_rad),
-            "stability_pass": stable_pass,
-            "retained_preloads": retained,
-            "retention_pass": retention_pass,
-            "retention_corrections": controller.retention_corrections,
+            "w_field_displacement": w.tolist(), "a_field_displacement": a.tolist(),
+            "w_pass": float(w[0]) > .35, "a_pass": float(a[1]) > .35,
+            "intake_pass": intake_pass, "intake_local_samples_m": samples,
+            "bump_crossed": crossed, "bump_max_robot_z_m": max_z,
+            "bump_max_tilt_deg": math.degrees(max_tilt), "stability_pass": stable,
+            "retained_preloads": retained, "retention_pass": retained == FRC_PRELOAD_COUNT,
         }
-        result["passed"] = bool(
-            result["w_pass"]
-            and result["a_pass"]
-            and result["intake_pass"]
-            and stable_pass
-            and retention_pass
-        )
-        output = PROJECT / "runs" / "robot_drive_intake_validation.json"
-        output.write_text(json.dumps(result, indent=2), encoding="utf-8")
-        print("CompetitionRobot_DRIVE_INTAKE " + json.dumps(result), flush=True)
-        sim.stop()
-        if not result["passed"]:
-            raise RuntimeError("robot drive/intake acceptance failed")
+        result["passed"] = all(result[key] for key in (
+            "w_pass", "a_pass", "intake_pass", "bump_crossed", "stability_pass", "retention_pass"
+        ))
+        rig.finish("drive_intake", result)
     finally:
         app.close()
 

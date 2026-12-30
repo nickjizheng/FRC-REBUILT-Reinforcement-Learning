@@ -255,7 +255,7 @@ def main() -> None:
     ap.add_argument("--seed-set", default="anchor_dev", choices=list(SEED_SETS))
     ap.add_argument("--episodes", type=int, default=32)
     ap.add_argument("--num-envs", type=int, default=4)
-    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_200.usd"))
+    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"))
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--dump-anchors", action="store_true",
                     help="write pre-handoff (frame,proprio,mean-action) anchor chunks")

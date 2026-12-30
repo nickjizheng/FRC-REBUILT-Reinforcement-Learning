@@ -73,7 +73,7 @@ def main() -> None:
 
         base = SEED_SETS["anchor_dev"]
         env = VecCompetitionEnv(VecEnvCfg(
-            num_envs=args.num_envs, template_usd=str(PROJECT_ROOT / "assets/rl/env_template_200.usd"),
+            num_envs=args.num_envs, template_usd=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"),
             cameras=True, episode_len_s=90.0, preload_prob=0.0, seed=base,
             spawn_under_trench=True, lock_storage_extended=False,
         ))

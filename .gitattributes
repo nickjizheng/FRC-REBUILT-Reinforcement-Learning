@@ -1,1 +1,17 @@
 runs/gui_camera_pose.json text eol=lf
+
+# Stage E hashes the exact source and route bytes before enabling AUTO.
+src/frc_rebuilt/rl/alliance_opening*.py text eol=lf
+src/frc_rebuilt/rl/preload_opening.py text eol=lf
+src/frc_rebuilt/rl/volley_release.py text eol=lf
+scripts/rl/routes/*.json text eol=lf
+examples/stage_e/*.json text eol=lf
+# The two original 203 routes were qualified with CRLF bytes. Preserve them in
+# source archives as well as Windows and Linux checkouts.
+scripts/rl/routes/auto203.json -text !eol whitespace=cr-at-eol
+examples/stage_e/validated_auto.json -text !eol whitespace=cr-at-eol
+results/stage_e/*.csv text eol=lf
+results/stage_e/*.json text eol=lf
+docs/media/stage-e/*.webp binary
+docs/media/stage-e/*.mp4 binary
+docs/media/stage-e/*.png binary

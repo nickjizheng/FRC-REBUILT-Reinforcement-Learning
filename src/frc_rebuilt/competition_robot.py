@@ -2,19 +2,46 @@
 from __future__ import annotations
 
 import math
-import random
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from frc_rebuilt.calibrated_controls import ShooterSetpoint, CalibratedRobotControl, wrap_angle
+from frc_rebuilt.calibrated_controls import (
+    CalibratedRobotControl,
+    ShooterSetpoint,
+    wrap_angle,
+)
+from frc_rebuilt import net_suspension
+from frc_rebuilt.robot_finishes import build_cad_visual, build_camera_visual, build_hopper_visual
+from frc_rebuilt.rope_net import (
+    CURVE_COUNTS, NET_SAG_M, NET_THICKNESS_M, ROPE_DIAMETER_M, rope_points,
+)
 from frc_rebuilt.robot_model import (
     ShooterInputs,
     ShooterState,
     ShooterStateMachine,
     quat_wxyz_to_matrix,
 )
+from frc_rebuilt.rollers import (
+    BED_PIVOT,
+    GATE_MASS_KG,
+    GATE_STROKE,
+    TILT_MASS_KG,
+    GUIDE_BASE_MPS,
+    GUIDE_STREAM_MPS,
+    DRUM_RADIUS,
+    MAX_SURFACE_MPS,
+    SURFACE_SPEED_RATIO,
+    surface_speed,
+    HOOD_ZERO_DEG,
+    MUZZLE,
+    ROLLERS,
+    build_rollers,
+    motor_targets,
+)
+from frc_rebuilt.rules import FUEL_RADIUS_M
 from frc_rebuilt.swerve import (
     MAX_WHEEL_SPEED_MPS,
     MODULE_ORDER,
@@ -39,63 +66,16 @@ SPLIT_CAD_ASSETS = {
 }
 ROBOT_ROOT_PATH = "/World/Robot/CompetitionRobot"
 ROBOT_MASS_KG = 52.0
-# The robot uses a continuous high-throughput path (a 5000 RPM tunnel
-# feeding an independently driven 1700 RPM final roller), rather than stopping
-# between tidy "volleys".  Keep the physically irregular 1/2/3-wide release,
-# but make three-wide contacts common and leave only a one-frame settling window
-# when the requested group has not quite reached the muzzle.
+# Existing contact-template checkpoints use v6. Newly authored articulations
+# have different ground contact points and need a separate physics identity.
+PHYSICS_CONTRACT = "rebuilt-2026-roller-v6"
+CAD_WHEEL_PHYSICS_CONTRACT = "rebuilt-2026-roller-v7"
+GUARDED_PHYSICS_CONTRACT = "rebuilt-2026-roller-v8"
+BED_TILT_RAD = math.radians(8.)
+TILT_REMAINING = 42
+# A command starts the drives. Only observed FUEL crossings count as shots.
 SHOOTER_COOLDOWN_S = 0.030
-SHOOTER_BATCH_WAIT_S = 0.018
-SHOOTER_VOLLEY_WEIGHTS = (0.10, 0.28, 0.62)  # one, two, three FUEL
-# Match-footage release model for a full-width competition shooter. The
-# real shooter is one full-width grip-tape drum (25 in between the side
-# plates), so FUEL exits anywhere along the row - there are no lanes - and
-# every ball carries its own small speed/direction error from foam
-# compression on the drum.  In the air that reads as an even curtain across
-# the whole shooter with no repeating shape.  Three FUEL cannot sit abreast
-# in a 0.48 m row without falling back into lanes (0.152 m diameter forces
-# fixed windows), and the real drum never releases them truly abreast anyway:
-# laterally-close FUEL leave milliseconds apart.  So lateral spots use the
-# minimum-gap slack construction with a SUB-diameter lateral floor, and
-# lateral neighbours are staggered a step along the flight path; the pair
-# guarantees a centre distance of sqrt(LAT_GAP^2 + (LON_STEP-LON_RAND)^2)
-# = 0.155 m > 0.152 m, so spawns never interpenetrate while the row reads
-# as one continuous random curtain.  Cadence is jittered off the metronome.
-SHOOTER_ROW_HALF_WIDTH_M = 0.24        # drum half-width minus ball radius
-SHOOTER_LAT_GAP_M = 0.118              # lateral floor between volley FUEL
-SHOOTER_LON_STEP_M = 0.115             # flight-path stagger, lat-neighbours
-SHOOTER_LON_RAND_M = 0.015             # extra per-ball stagger randomness
-# The curtain look comes from the spatial ladder + cadence above; velocity
-# error only costs accuracy.  Jitters are sized so the worst-case stack-up at
-# 4 m is ~0.06 m range and, with the convergence term cancelling most of the
-# lateral spawn offset over the flight, ~0.10 m lateral - well inside the
-# hub mouth.
-SHOOTER_SPEED_JITTER_FRAC = 0.007      # +/-0.7% exit speed per ball
-SHOOTER_YAW_JITTER_DEG = 0.5           # per-ball lateral direction error
-SHOOTER_PITCH_JITTER_DEG = 0.3         # per-ball vertical direction error
-SHOOTER_CONVERGE_FRAC = 0.75           # lateral offset fraction aimed out
-SHOOTER_CADENCE_JITTER = (0.8, 1.7)    # cadence randomness between volleys
-# Cadence normalised PER BALL, not per volley: after an n-wide release the
-# next window is n * SHOOTER_BALL_PERIOD_S (x jitter), so the stream carries
-# the same balls-per-second whether the hopper is full (3-wides) or nearly
-# empty (1/2-wides).  Without this the tail of the magazine fired sparse
-# singles at the full triple cadence - 3x thinner in the air.
-SHOOTER_BALL_PERIOD_S = 0.0125
-# FRC's source prefab exposes eight real PRELOAD anchors.  There is deliberately
-# no software capacity: after preload, every FUEL remains a dynamic PhysX body
-# and the hopper's collision walls/jamming determine how many more will fit.
 FRC_PRELOAD_COUNT = 8
-INTAKE_PULL_SPEED_MPS = 4.0
-INTAKE_INDEX_SPEED_MPS = 1.50
-INTAKE_SIMULTANEOUS_LANES = 3
-INTAKE_LATERAL_RELEASE_LIMIT_M = 0.265
-HOPPER_PRESSURE_CAPACITY = 60
-# 152 mm foam FUEL can locally flatten by roughly 6% in a packed hopper.
-# Release still requires 140 mm centre clearance; PhysX/net contacts decide the
-# final packing and the retention acceptance rejects any pressure ejection.
-FUEL_RELEASE_CLEARANCE_M = 0.140
-SHOOTER_LANES = 3
-SHOOTER_LANE_SPACING_M = 0.16
 DRIVER_SPEED_RATE = 0.7
 DRIVER_ANGULAR_RATE = 0.95
 MAX_ANGULAR_RATE_RAD_S = 0.75 * 2.0 * math.pi
@@ -107,34 +87,30 @@ DRIVER_ACCEL_LIMIT_MPS2 = 2.8
 DRIVER_DECEL_LIMIT_MPS2 = 4.0
 DRIVER_ANGULAR_ACCEL_LIMIT_RAD_S2 = 5.0
 DRIVER_CONTROL_DT_S = 1.0 / 30.0
-AUTO_ALIGN_TOLERANCE_DEG = 0.35
-FIRE_MAX_YAW_RATE_DPS = 4.0
-SCORE_FIRE_MAX_SPEED_MPS = 2.5
+AUTO_ALIGN_TOLERANCE_DEG = 0.25
+FIRE_MAX_YAW_RATE_DPS = 2.0
+SCORE_FIRE_MAX_SPEED_MPS = 0.09
+# Allow for residual rotation from kicker engagement to the muzzle.
+SCORE_RELEASE_TOLERANCE_DEG = 0.30
+FEED_TO_RELEASE_S = 0.10
+SUSTAINED_AFTER_TICKS = round(.10 / DRIVER_CONTROL_DT_S)
 FERRY_AIM_TOLERANCE_DEG = 2.0
 FERRY_FIRE_MAX_SPEED_MPS = 3.0
 FERRY_FIRE_MAX_YAW_RATE_DPS = 18.0
-SCORE_AIM_KP = 6.0
+SCORE_AIM_KP = 10.0
 FERRY_AIM_KP = 8.0
-AIM_YAW_DAMPING = 0.65
+SCORE_YAW_DAMPING = .44
+FERRY_YAW_DAMPING = .65
 SCORE_AIM_MAX_OMEGA_RAD_S = 3.0
 FERRY_AIM_MAX_OMEGA_RAD_S = 4.0
 
 HUB_TARGETS = {
-    "red": np.array([0.0199, 3.6874, 1.3646], dtype=np.float32),
-    "blue": np.array([-0.0199, -3.6874, 1.3646], dtype=np.float32),
+    "red": np.array([0.0, 3.6449, 1.8288], dtype=np.float32),
+    "blue": np.array([0.0, -3.6449, 1.8288], dtype=np.float32),
 }
-# Pull the landing point this far along the line of fire toward the robot:
-# the raw FRC sensor target sits ~0.17 m outboard of the funnel centre
-# (structure spans y 2.775..4.259 -> middle 3.517), so uncorrected streams
-# read as landing at the back rim.
-HUB_AIM_SHORT_BIAS_M = 0.18
 
 # ---- Ferry / return lob (2026 meta: "ferry from the opponent zone") -------
-# Measured hub structure bounds (assets/fresh_frc field_meshes): footprint
-# x +/-0.746 m, y 2.775..4.259 m per alliance, top rim z 3.059 m.  A return
-# lob must clear a hub box or use a side lane; the solver samples the
-# parabola across both hub footprints and refuses blocked lanes.
-NEUTRAL_ZONE_HALF_Y_M = 2.775        # own zone starts past the hub band edge
+NEUTRAL_ZONE_HALF_Y_M = 3.048
 # A legal HUB shot must be taken from a stable spot clearly INSIDE the own court -
 # not from a ramp/trench crossing right at the neutral-zone edge. Late Stage-C
 # policies learned to fire while still ON a bump ramp (tilted) or from the trench
@@ -146,61 +122,31 @@ FIRE_OWN_COURT_MARGIN_M = 0.35       # HUB shot legal only past y = board + this
 FIRE_MAX_TILT_DEG = 7.0              # refuse a HUB shot while the chassis is tilted on a
                                      # ramp (~0 deg flat, ~15 deg on a bump ramp).
 FERRY_HUB_BLOCK_X_HALF_M = 0.95      # hub footprint + FUEL clearance
-FERRY_HUB_BLOCK_Y_M = (2.775, 4.259)
+FERRY_HUB_BLOCK_Y_M = (3.048, 4.2418)
 FERRY_HUB_BLOCK_TOP_M = 3.26         # rim 3.059 + FUEL diameter margin
 FERRY_PITCH_DEG = 55.0               # the big cross-field parabola
 FERRY_SIDE_LANE_X_M = 2.55           # open corridor beside the hubs
 FERRY_TARGET_Y_M = 4.35              # own-zone landing row (sign by alliance)
 FERRY_TARGET_X_LIMIT_M = 3.35
+# Aim the timed-match pass beyond the trench roof and BUMP. These are
+# nominal floor targets only. PhysX determines the actual landing point.
+MATCH_FERRY_TARGET_Y_M = 5.5
+MATCH_FERRY_LANE_X_M = 2.3
+MATCH_FERRY_MAX_SPEED_MPS = .25
+# Measured median exit speed on the two packed 55° volleys was 3–8%
+# above command. Account for that transfer and the forward muzzle offset.
+MATCH_FERRY_TRANSFER = 1.06
 FERRY_MIN_RANGE_M = 2.5
 FERRY_MAX_EXIT_SPEED_MPS = 11.0
 FERRY_MIN_EXIT_SPEED_MPS = 6.0
 FERRY_MUZZLE_Z_M = 0.60
-FERRY_LANDING_Z_M = 0.076
+FERRY_LANDING_Z_M = FUEL_RADIUS_M
 
-# The CAD side view establishes the shooter at robot -X; robot's command code
-# likewise passes angleOfShooter=180 degrees.  Values are measured from the
-# optimized CAD envelope and can later be refined from a component-level STEP.
-MUZZLE_LOCAL = np.array([-0.46, 0.0, 0.55], dtype=np.float32)
-# Shooter is robot -X, so the robot ground intake is on robot +X.  Captured
-# balls follow this visible conveyor path at the FRC ballshooting_v2 speed
-# rather than teleporting directly into a storage slot.
-INTAKE_CENTER_LOCAL = np.array([0.52, 0.0, 0.11], dtype=np.float32)
-INTAKE_HALF_EXTENTS = np.array([0.14, 0.35, 0.13], dtype=np.float32)
-INTAKE_PATH_LOCAL = np.array(
-    [
-        [0.64, 0.0, 0.09],   # grab a ball off the floor in front of the bumper
-        [0.54, 0.0, 0.105],  # feed it under the front board to the roller nip
-        [0.40, 0.0, 0.135],  # cross the board while the whole ball is below it
-        [0.40, 0.0, 0.340],  # lift above the highest rigid hopper roller
-        [0.40, 0.0, 0.340],  # placeholder: high approach over the target column
-        [0.40, 0.0, 0.320],  # placeholder: descend into the release-grid cell
-    ],
-    dtype=np.float32,
-)
-# Candidate indexer destinations inside the rigid hopper.  These are insertion
-# targets, not pinned storage slots: after release every FUEL remains dynamic.
-# Staggered close-packing: adjacent layers are 125 mm apart vertically and
-# offset 80 mm in X, giving >148 mm centre distance for 152 mm foam FUEL.
-# The sloped net has less headroom toward +X, so upper layers stop rearward.
-# 16 + 12 + 12 + 8 hopper targets, plus eight turret targets = 56 total.
-INTAKE_RELEASE_GRID_LOCAL = np.asarray(
-    [
-        [x, y, z]
-        for z, x_positions in (
-            (0.270, (-0.060, 0.100, 0.260, 0.400)),
-            (0.395, (0.020, 0.180, 0.340)),
-            (0.520, (-0.060, 0.100, 0.260)),
-            (0.645, (0.020, 0.180)),
-        )
-        for x in x_positions
-        for y in (-0.240, -0.080, 0.080, 0.240)
-    ],
-    dtype=np.float32,
-)
-# Real open-top container volume.  The floor sits just above the roller bed and
-# the walls rise to the open top where the deformable net closes the lid, so the
-# full bottom + top space stores FUEL (physics-limited, ~45 balls).
+MUZZLE_LOCAL = np.array(MUZZLE, dtype=np.float32)
+# Resting field ball touching the lower intake roller, for validation only.
+INTAKE_CENTER_LOCAL = np.array([0.53, 0.0, FUEL_RADIUS_M], dtype=np.float32)
+
+# Contact surfaces for the roller bed, walls and segmented net lid.
 HOPPER_FLOOR_Z = 0.145
 # This is the FIXED lower hopper wall.  The split upper sheets and net provide
 # containment above it.  Raising this proxy to 0.70 m left a fixed 0.70 m wall
@@ -208,21 +154,10 @@ HOPPER_FLOOR_Z = 0.145
 HOPPER_WALL_TOP_M = 0.50
 HOPPER_MIN_LOCAL = np.array([-0.13, -0.34, HOPPER_FLOOR_Z], dtype=np.float32)
 HOPPER_MAX_LOCAL = np.array([0.50, 0.34, 0.82], dtype=np.float32)
-FEEDER_MAX_X_LOCAL = 0.18
-# Fast tunnel transport keeps successive groups almost touching, matching the
-# continuous-stream behaviour of the real reference roller floor/tunnel.  The launch
-# velocity is still calculated independently by the calibrated shooter model.
-FEEDER_CONVEY_SPEED_MPS = 3.0
-# Eight-ball pre-shot area inside the turret: two rows of four, centred between
-# the front/rear roller banks.  Shooter release remains a maximum three-ball
-# volley; the fourth ball waits for the next roller index.
+# Placement is used only at reset. Both rows rest on the powered floor
+# with 1.1 mm nominal foam compression between the kicker and bed.
 FEEDER_READY_LOCAL = np.asarray(
-    [
-        [-0.160, -0.2325, 0.215], [-0.160, -0.0775, 0.215],
-        [-0.160, 0.0775, 0.215], [-0.160, 0.2325, 0.215],
-        [-0.299, -0.2325, 0.371], [-0.299, -0.0775, 0.371],
-        [-0.299, 0.0775, 0.371], [-0.299, 0.2325, 0.371],
-    ],
+    [[x, y, z] for x, z in ((-.2623, .2266), (-.080, .270)) for y in (-.234, -.078, .078, .234)],
     dtype=np.float32,
 )
 
@@ -230,12 +165,8 @@ FEEDER_READY_LOCAL = np.asarray(
 # bumper is continuous, soft padding outside the whole frame.  It is modeled
 # as removable front/rear C assemblies whose side returns meet at mid-frame;
 # the intake deploys over/under it and the bumper itself is not a ramp.
-# Bumper bottom.  Kept just below the FRC 2.5" zone so the skirt still limits FUEL
-# from wedging under the frame, but NOT so low it catches the field ramps (whose
-# tops reach ~0.093 m): a skirt at ~2 cm hung into the ramp face and blocked the
-# wheels from climbing.  A flat skirt can't fully seal balls AND clear a ramp that
-# is taller than a ball, so this favours ramp clearance; low bumper friction below
-# lets it slide up ramps.
+# Keep the rigid padding clear of the ramps. The separate compliant lower
+# lip can compress at the BUMP crest, where a rigid 20 mm skirt hung up.
 BUMPER_BOTTOM_M = 0.065
 BUMPER_TOP_M = 5.75 * 0.0254
 BUMPER_CENTER_Z_M = 0.5 * (BUMPER_BOTTOM_M + BUMPER_TOP_M)
@@ -249,44 +180,60 @@ BUMPER_OUTER_HALF_M = 0.43
 BUMPER_DEPTH_M = 0.062
 BUMPER_CENTER_X_M = -0.142
 BUMPER_BLUE_RGBA = (0.025, 0.16, 0.82, 1.0)
+# Estimate the static chassis mass at the CAD wheelbase midpoint. The split
+# moving links, axles, intake and all carried FUEL retain their own masses.
+CHASSIS_COM_M = (BUMPER_CENTER_X_M, 0., .18)
+# Position gain, damping and peak torque (N m). At the 155 mm scoop
+# lever arm this caps static downward force at about 116 N. The arm can
+# yield to FUEL under it instead of jacking the front axle off the carpet.
+FOLD_DRIVE = (240., 8., 18.)
+LEGACY_FOLD_DRIVE = (500., 50., 180.)
 
-# Onboard vision rig.  These cameras are real chassis children, not world-fixed
-# debug views.  Their conservative housing boxes include the camera body,
-# bracket standoff and cable strain relief.  Every box remains inside the blue
-# bumper plan envelope and below z=0.47 m, so the existing 0.533 m compact CAD
-# crown—not a camera—continues to define trench clearance.
+
+def underbody_rails():
+    """Four contiguous strips under the bumper, clear of the folding scoop."""
+    outer, depth = BUMPER_OUTER_HALF_M, .035
+    bottom = .036
+    z, h = (BUMPER_BOTTOM_M + bottom) / 2, (BUMPER_BOTTOM_M - bottom) / 2
+    for sign in (-1, 1):
+        offset = sign * (outer - depth / 2)
+        yield (depth / 2, outer, h), (BUMPER_CENTER_X_M + offset, 0., z)
+        yield (outer - depth, depth / 2, h), (BUMPER_CENTER_X_M, offset, z)
+
+# The intake and shooter mounts move with the respective mechanisms.
+# The navigation camera is chassis-fixed. Each has a physical housing.
 CAMERA_RESOLUTION = (640, 360)
 CAMERA_RATE_HZ = 10
-CAMERA_RIG_REVISION = "unversioned_front_center"
+CAMERA_RIG_REVISION = "roller_clearance_v1"
 CAMERA_TWO_VIEW_NAMES = ("intake", "shooter")
 CAMERA_BASELINE_NAMES = ("intake", "shooter", "navigation")
+CAMERA_SURROUND_NAMES = (*CAMERA_BASELINE_NAMES, "right")
+CAMERA_SURROUND_REVISION = "surround_rgbd_v1"
 CAMERA_ABLATION_NAMES = ("intake", "shooter", "navigation")
 CAMERA_HORIZONTAL_APERTURE_MM = 20.955
 CAMERA_RIG = {
-    # Mounted on the folding intake link.  In deployed mode the lens is at the
-    # front crossbar and sees the complete collection row; in compact mode the
-    # same rigid transform folds beneath the 0.533 m compact crown.
+    # Keep the complete body above the intake nip, on the front board.
+    # A link-local x=.290 on the folding link put the housing in the ball path.
     "intake": {
-        "parent_path": f"{ROBOT_ROOT_PATH}/CADMechanisms/Intake",
-        "position": (0.335, 0.0, 0.055),
-        "direction": (1.0, 0.0, -0.320),
+        "parent_path": f"{ROBOT_ROOT_PATH}/CADMechanisms/HorizontalExtension",
+        "position": (.548, 0., .435),
+        "direction": (1.0, 0., -.66),
         "hfov_deg": 110.0,
-        "housing_half_extents": (0.040, 0.035, 0.025),
-        "housing_center": (0.290, 0.0, 0.055),
-        "compact_top_m": 0.515,
+        "housing_half_extents": (.040, .035, .025),
+        "housing_center": (.503, 0., .435),
+        "compact_top_m": .460,
         "role": "intake-mouth, complete collection row and near-field FUEL",
     },
-    # Parent to the retracting shooter link, immediately behind the exit.  It
-    # sees along the actual firing axis and lowers with the turret for trench
-    # passage instead of remaining on the chassis.
+    # Put the shooter lens behind the muzzle and its housing clear of
+    # the flight corridor. Offset to the side of the drum end plate.
     "shooter": {
         "parent_path": f"{ROBOT_ROOT_PATH}/CADMechanisms/ShooterRetract",
-        "position": (-0.462, 0.0, 0.530),
-        "direction": (-1.0, 0.0, 0.250),
+        "position": (-.527, .346, .530),
+        "direction": (-1.0, -.12, .25),
         "hfov_deg": 100.0,
-        "housing_half_extents": (0.040, 0.035, 0.025),
-        "housing_center": (-0.418, 0.0, 0.530),
-        "compact_top_m": 0.415,
+        "housing_half_extents": (.040, .035, .025),
+        "housing_center": (-.482, .346, .530),
+        "compact_top_m": .415,
         "role": "firing axis, HUB opening, shot corridor and reverse travel",
     },
     # High protected chassis view for horizon, trenches and side context.  The
@@ -302,6 +249,15 @@ CAMERA_RIG = {
         "compact_top_m": 0.505,
         "role": "wide left-side context, trenches, obstacles and distant FUEL",
     },
+}
+# Render the fourth sensor only on request. Older policies keep their three
+# optical transforms, input order and tensor dimensions.
+CAMERA_RIG["right"] = {
+    **CAMERA_RIG["navigation"],
+    "position": (-.050, -.430, .480),
+    "direction": (0., -1., -.24),
+    "housing_center": (-.050, -.385, .480),
+    "role": "right-side near-field FUEL and crossing traffic",
 }
 CAMERA_PRIM_PATHS = {
     name: f"{spec['parent_path']}/Sensors/Cameras/{name}/OpticalCamera"
@@ -337,10 +293,10 @@ CAD_HOPPER_BASE_PATH = f"{ROBOT_ROOT_PATH}/chassis/CADMechanisms/HopperBase"
 CAD_HORIZONTAL_PATH = f"{CAD_MECHANISM_ROOT}/HorizontalExtension"
 CAD_VERTICAL_PATH = f"{CAD_MECHANISM_ROOT}/VerticalExtension"
 CAD_SHOOTER_RETRACT_PATH = f"{CAD_MECHANISM_ROOT}/ShooterRetract"
-NET_EXTENDED_COLLIDER_ROOT = f"{ROBOT_ROOT_PATH}/chassis/NetCollisionExtended"
+NET_SUPPORT_ROOT = f"{ROBOT_ROOT_PATH}/NetSupports"
 NET_COMPACT_COLLIDER_ROOT = f"{ROBOT_ROOT_PATH}/chassis/NetCollisionCompact"
 NET_VISUAL_ROOT = f"{ROBOT_ROOT_PATH}/chassis/NetMotion"
-CAD_INTAKE_PIVOT = np.array([0.145, 0.0, 0.20], dtype=np.float32)
+CAD_INTAKE_PIVOT = np.array([.17120, 0., .18089], dtype=np.float32)
 CAD_HORIZONTAL_RETRACT_M = 0.145
 # Align the 0.7408 m upper assembly with the 0.5328 m lower-frame top.
 CAD_VERTICAL_LOWER_M = 0.208
@@ -349,6 +305,11 @@ CAD_SHOOTER_LOWER_M = 0.140
 # ticks produce a roughly 0.70 s compact/deploy program at 60 Hz.
 INTAKE_EXTENSION_PER_S = 3.0
 CONTAINER_EXTENSION_PER_S = 3.0
+INTAKE_STALL_S = .60
+INTAKE_RELIEF_S = 4 / 30
+INTAKE_RETRY_S = .50
+INTAKE_MAX_RETRIES = 3
+FOLD_CLEAR_X_M = .046
 
 # Initial inspection pose beneath the blue TRENCH.  Local +X is the intake/nose;
 # +90 degrees points it toward the NEUTRAL ZONE.  With the asymmetric bumper
@@ -365,7 +326,7 @@ BLUE_TRENCH_CLEAR_X_MIN_M = 2.7189
 BLUE_TRENCH_CLEAR_X_MAX_M = 3.9975
 NET_EXTENDED_CORNERS = np.asarray(
     [
-        [0.1892, -0.317, 0.727], [0.1892, 0.317, 0.727],
+        [0.1892, -0.35, 0.727], [0.1892, 0.35, 0.727],
         [0.50, -0.35, 0.528], [0.50, 0.35, 0.528],
     ],
     dtype=np.float32,
@@ -376,13 +337,6 @@ NET_EXTENDED_CORNERS = np.asarray(
 # colliders (PhysX cannot robustly collide moving concave meshes).  These boxes
 # follow the measured CAD envelopes closely and are parented to the same moving
 # links as their visual counterparts.
-HOPPER_ROLLER_COLLIDERS = (
-    ((0.016, 0.273, 0.016), (-0.262, 0.002, 0.137)),
-    ((0.016, 0.273, 0.016), (-0.207, 0.002, 0.129)),
-    ((0.016, 0.273, 0.016), (0.031, 0.002, 0.212)),
-    ((0.016, 0.273, 0.016), (0.097, 0.002, 0.223)),
-    ((0.016, 0.273, 0.016), (0.164, 0.002, 0.233)),
-)
 UPPER_SIDE_BOARD_COLLIDERS = (
     ((0.182, 0.010, 0.210), (0.006, -0.344, 0.527)),
     ((0.182, 0.010, 0.210), (0.006, 0.344, 0.527)),
@@ -391,39 +345,20 @@ FRONT_SIDE_POST_COLLIDERS = (
     ((0.014, 0.014, 0.153), (0.486, -0.331, 0.381)),
     ((0.014, 0.014, 0.153), (0.486, 0.336, 0.381)),
 )
+# The exit is open. The old fixed roof and rear gate sealed the muzzle.
 FEEDER_TUNNEL_COLLIDERS = (
-    # Clearances below are measured for the 152 mm FUEL diameter and the two
-    # four-wide FEEDER_READY_LOCAL rows.  The old proxies overlapped the bottom
-    # row by 16 mm and each outer ball by 20.5 mm, turning a full feeder into a
-    # PhysX spring that ejected balls through the rear of the turret.
-    ((0.100, 0.340, 0.006), (-0.235, 0.0, 0.127)),  # thin fixed roller bed
-    ((0.100, 0.300, 0.018), (-0.235, 0.0, 0.645)),  # real top roller/stop
-    # x=-0.42 leaves the staged row clear on its +X side and the already
-    # released muzzle spheres clear on its -X side.
-    ((0.014, 0.340, 0.242), (-0.420, 0.0, 0.402)),  # closed rear stop
-    ((0.100, 0.012, 0.242), (-0.235, -0.345, 0.402)),
-    ((0.100, 0.012, 0.242), (-0.235, 0.345, 0.402)),
+    ((.157, .34, .008), (-.290, 0., .127)),
+    ((.012, .34, .145), (-.449, 0., .275)),
+    ((.157, .012, .180), (-.290, -.345, .305)),
+    ((.157, .012, .180), (-.290, .345, .305)),
 )
 SHOOTER_CAGE_COLLIDERS = (
-    ((0.120, 0.012, 0.129), (-0.333, -0.330, 0.514)),
-    ((0.120, 0.012, 0.129), (-0.333, 0.330, 0.514)),
-    # Top guard stops before the x=-0.46 muzzle.  The previous span began at
-    # x=-0.453, so a 76 mm-radius FUEL overlapped it the instant it launched.
-    ((0.070, 0.330, 0.012), (-0.285, 0.0, 0.631)),
+    ((.170, .012, .100), (-.290, -.345, .522)),
+    ((.170, .012, .100), (-.290, .345, .522)),
 )
 # Low, inset belly pan: closes the under-chassis leak without extending into
 # the +X intake mouth or the moving front rollers.
 BELLY_PAN_COLLIDER = ((0.340, 0.330, 0.012), (-0.100, 0.0, 0.090))
-TURRET_ROLLER_COLLIDERS = (
-    ((0.016, 0.296, 0.016), (-0.344, 0.002, 0.190)),
-    ((0.016, 0.296, 0.016), (-0.374, 0.002, 0.237)),
-    ((0.016, 0.296, 0.016), (-0.389, 0.002, 0.290)),
-    ((0.016, 0.296, 0.016), (-0.390, 0.002, 0.345)),
-    ((0.016, 0.296, 0.016), (-0.390, 0.002, 0.400)),
-    ((0.024, 0.300, 0.024), (-0.208, 0.009, 0.310)),
-    ((0.007, 0.332, 0.007), (-0.218, 0.009, 0.394)),
-    ((0.007, 0.330, 0.007), (-0.420, -0.004, 0.470)),
-)
 
 
 def _box_triangles(half: tuple[float, float, float], center=(0.0, 0.0, 0.0)) -> np.ndarray:
@@ -509,7 +444,7 @@ def _storage_curve_segments(position: float):
 
 
 def _four_corner_soft_net_point(
-    corners: np.ndarray, u: float, v: float, *, center_sag_m: float = 0.145
+    corners: np.ndarray, u: float, v: float, *, center_sag_m: float = NET_SAG_M
 ) -> np.ndarray:
     """Point on the corner-supported net surface in robot-local coordinates."""
     anchors = np.asarray(corners, dtype=np.float32)
@@ -529,59 +464,28 @@ def _four_corner_soft_net_point(
     return result
 
 
-def _four_corner_soft_net_segments(
-    corners: np.ndarray,
-    *,
-    rope_count: int = 9,
-    samples_per_rope: int = 13,
-    center_sag_m: float = 0.145,
-) -> tuple[list[tuple[tuple[float, float, float], tuple[float, float, float]]], np.ndarray]:
-    """Build the hanging reference storage net with only its four corners anchored.
+def _net_side_panels() -> list[np.ndarray]:
+    """Tapered lacing between the deployed roof and the moving side sheets.
 
-    ``corners`` is ordered rear-left, rear-right, front-left, front-right in
-    robot coordinates.  The bilinear surface follows the slanted hopper mouth;
-    gravity-like sag is zero at the four tie points, appreciable along the free
-    edges, and greatest in the middle.  Returning ordinary curve segments keeps
-    the net lightweight while making its flexible shape explicit in the GUI.
+    A 150 mm ball cannot fit between the strands. Two low-friction convex
+    skins close the triangular pockets that used to catch compressed FUEL.
+    They retract with the tall link and disable with the long roof.
     """
-    anchors = np.asarray(corners, dtype=np.float32)
-    if anchors.shape != (4, 3):
-        raise ValueError("soft-net corners must have shape (4, 3)")
-    rope_count = max(3, int(rope_count))
-    samples_per_rope = max(3, int(samples_per_rope))
-
-    segments: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
-    rope_parameters = np.linspace(0.0, 1.0, rope_count)
-    samples = np.linspace(0.0, 1.0, samples_per_rope)
-    # Two crossing rope families form the real open knotted mesh.  Each rope is
-    # sampled into short pieces so the rendered curve visibly bends under load.
-    for fixed_v in rope_parameters:
-        points = [
-            _four_corner_soft_net_point(anchors, float(u), float(fixed_v), center_sag_m=center_sag_m)
-            for u in samples
-        ]
-        segments.extend(
-            (tuple(float(value) for value in a), tuple(float(value) for value in b))
-            for a, b in zip(points[:-1], points[1:])
-        )
-    for fixed_u in rope_parameters:
-        points = [
-            _four_corner_soft_net_point(anchors, float(fixed_u), float(v), center_sag_m=center_sag_m)
-            for v in samples
-        ]
-        segments.extend(
-            (tuple(float(value) for value in a), tuple(float(value) for value in b))
-            for a, b in zip(points[:-1], points[1:])
-        )
-    return segments, anchors
+    panels = []
+    for sign in (-1., 1.):
+        panel = _box_triangles((.156, .010, .118), (.344, sign * .344, .609))
+        high = panel[:, :, 2] > .6
+        panel[:, :, 2][high] -= .199 * (panel[:, :, 0][high] - .188) / .312
+        panels.append(panel)
+    return panels
 
 
 def _four_corner_soft_net_collision_blocks(
     corners: np.ndarray,
     *,
     resolution: int = 6,
-    thickness_m: float = 0.018,
-    center_sag_m: float = 0.145,
+    thickness_m: float = NET_THICKNESS_M,
+    center_sag_m: float = NET_SAG_M,
 ) -> list[np.ndarray]:
     """Closed convex tiles forming a continuous solid collision net.
 
@@ -625,19 +529,6 @@ def _four_corner_soft_net_collision_blocks(
 def _hopper_slots() -> np.ndarray:
     """The eight FRC preloads begin in the two four-wide turret rows."""
     return FEEDER_READY_LOCAL.copy()
-
-
-def _point_on_polyline(points: np.ndarray, distance_m: float) -> tuple[np.ndarray, bool]:
-    """Return a point ``distance_m`` along a polyline and completion state."""
-    segments = points[1:] - points[:-1]
-    lengths = np.linalg.norm(segments, axis=1)
-    remaining = max(0.0, float(distance_m))
-    for start, delta, length in zip(points[:-1], segments, lengths):
-        if remaining <= float(length):
-            fraction = remaining / max(1e-9, float(length))
-            return start + delta * fraction, False
-        remaining -= float(length)
-    return points[-1].copy(), True
 
 
 def camera_orientation_wxyz(
@@ -694,6 +585,16 @@ def camera_orientation_wxyz(
     return quat / (np.linalg.norm(quat) + 1e-12)
 
 
+def cad_module_center(name: str) -> tuple[float, float, float]:
+    """Convert a swerve-center-relative axle into the STEP chassis frame.
+
+    The module centroid is at the center of the bumper square. Leave the
+    relative lever arms used by inverse kinematics in the swerve frame.
+    """
+    mx, my = MODULE_POSITIONS[name]
+    return BUMPER_CENTER_X_M + mx, my, WHEEL_RADIUS_M
+
+
 class CompetitionRobotArticulationBuilder:
     """Author the lightweight CAD visual plus a physical four-module swerve."""
 
@@ -744,15 +645,15 @@ class CompetitionRobotArticulationBuilder:
         chassis_prim = chassis.GetPrim()
         UsdPhysics.RigidBodyAPI.Apply(chassis_prim)
         mass = UsdPhysics.MassAPI.Apply(chassis_prim)
-        mass.CreateMassAttr(ROBOT_MASS_KG - 6.0)
-        mass.CreateCenterOfMassAttr(Gf.Vec3f(0.03, 0.0, 0.18))
+        # Four 1.5 kg swerve modules, four .75 kg links and .4 kg hood.
+        mass.CreateMassAttr(ROBOT_MASS_KG - 9.4 - net_suspension.TOTAL_MASS_KG
+                            - GATE_MASS_KG - TILT_MASS_KG - sum(r.mass_kg for r in ROLLERS))
+        mass.CreateCenterOfMassAttr(Gf.Vec3f(*CHASSIS_COM_M))
         chassis_rb = sb.PhysxSchema.PhysxRigidBodyAPI.Apply(chassis_prim)
-        # Sweep-based CCD for the frame: at teleop speed the chassis crosses
-        # ~5 cm per 60 Hz step while these detailed colliders keep 4 mm
-        # contact envelopes (needed for the real 18-29 mm trench gaps), so
-        # without CCD a hard drive into a wall/hub interpenetrated visibly
-        # and thin field boards could be tunnelled outright.
-        chassis_rb.CreateEnableCCDAttr(True)
+        # Resolve contacts at 240 Hz. With swept CCD a loaded articulation
+        # stalled in PhysX at the blue BUMP. Speculative CCD prevented the
+        # eight-preload robot from cresting the same obstacle.
+        chassis_rb.CreateEnableCCDAttr(False)
 
         # The eDrawings master export is losslessly partitioned by original
         # assembly path, so the complete CAD remains visible while intake,
@@ -778,12 +679,16 @@ class CompetitionRobotArticulationBuilder:
                 part = np.load(SPLIT_CAD_ASSETS[group])
                 part_vertices = np.asarray(part["vertices"], dtype=np.float32)
                 part_faces = np.asarray(part["faces"], dtype=np.int32)
-                if group == "intake":
-                    part_vertices = part_vertices - CAD_INTAKE_PIVOT
-                part_visual = sb._mesh(
-                    f"{path}/CAD", part_vertices[part_faces], (0.62, 0.65, 0.69, 1.0)
-                )
-                sb.UsdShade.MaterialBindingAPI.Apply(part_visual).Bind(cad_material)
+                if group == "hopper_base":
+                    build_hopper_visual(
+                        sb, f"{path}/CAD", part_vertices, part_faces,
+                        f"{self.root_path}/bed_tilt_body/CAD", BED_PIVOT,
+                    )
+                else:
+                    build_cad_visual(
+                        sb, f"{path}/CAD", group, part_vertices, part_faces,
+                        pivot=CAD_INTAKE_PIVOT if group == "intake" else None,
+                    )
                 if group in (
                     "intake", "hopper_horizontal", "hopper_vertical", "shooter_retract"
                 ):
@@ -791,7 +696,7 @@ class CompetitionRobotArticulationBuilder:
                     UsdPhysics.MassAPI.Apply(xform.GetPrim()).CreateMassAttr(0.75)
                     link_rb = sb.PhysxSchema.PhysxRigidBodyAPI.Apply(xform.GetPrim())
                     # mechanism links ride the chassis at the same speeds
-                    link_rb.CreateEnableCCDAttr(True)
+                    link_rb.CreateEnableCCDAttr(False)
 
             intake_joint = UsdPhysics.RevoluteJoint.Define(
                 stage, f"{self.root_path}/joints/intake_fold"
@@ -808,12 +713,12 @@ class CompetitionRobotArticulationBuilder:
             intake_drive = UsdPhysics.DriveAPI.Apply(intake_joint.GetPrim(), "angular")
             intake_drive.CreateTypeAttr("force")
             intake_drive.CreateTargetPositionAttr(0.0)
-            intake_drive.CreateStiffnessAttr(500.0)
-            intake_drive.CreateDampingAttr(50.0)
-            intake_drive.CreateMaxForceAttr(180.0)
+            intake_drive.CreateStiffnessAttr(math.radians(FOLD_DRIVE[0]))
+            intake_drive.CreateDampingAttr(math.radians(FOLD_DRIVE[1]))
+            intake_drive.CreateMaxForceAttr(FOLD_DRIVE[2])
             sb.PhysxSchema.PhysxJointAPI.Apply(
                 intake_joint.GetPrim()
-            ).CreateMaxJointVelocityAttr(math.radians(150.0))
+            ).CreateMaxJointVelocityAttr(abs(INTAKE_STOW_ANGLE_DEG) * INTAKE_EXTENSION_PER_S)
 
             for path, joint_name, axis, lower in (
                 (CAD_HORIZONTAL_PATH, "horizontal_retract", "X", -CAD_HORIZONTAL_RETRACT_M),
@@ -903,8 +808,7 @@ class CompetitionRobotArticulationBuilder:
             UsdGeom.Xform.Define(stage, camera_root)
             mount_path = f"{camera_root}/{name}"
             UsdGeom.Xform.Define(stage, mount_path)
-            # Cosmetic black housing VISUALS removed (declutter + render cost);
-            # the housing COLLISION boxes still enforce the real envelope.
+            build_camera_visual(sb, mount_path, spec)
             housing = sb._mesh(
                 f"{mount_path}/HousingCollider",
                 _box_triangles(
@@ -997,14 +901,18 @@ class CompetitionRobotArticulationBuilder:
         # and update all ropes/knots from the two joint positions together.
         UsdGeom.Xform.Define(stage, NET_VISUAL_ROOT)
         net_corners = NET_EXTENDED_CORNERS.copy()
-        top_net_segments, net_anchors = _four_corner_soft_net_segments(net_corners)
-        net_curves(
-            f"{NET_VISUAL_ROOT}/Ropes", top_net_segments, 0.0055,
-            black_net, (0.018, 0.020, 0.024),
-        )
+        ropes = UsdGeom.BasisCurves.Define(stage, f"{NET_VISUAL_ROOT}/Ropes")
+        ropes.CreateTypeAttr(UsdGeom.Tokens.linear)
+        ropes.CreateWrapAttr(UsdGeom.Tokens.nonperiodic)
+        ropes.CreateCurveVertexCountsAttr(list(CURVE_COUNTS))
+        ropes.CreatePointsAttr(sb.Vt.Vec3fArray.FromNumpy(rope_points(net_corners)))
+        ropes.CreateWidthsAttr([ROPE_DIAMETER_M])
+        ropes.SetWidthsInterpolation(UsdGeom.Tokens.constant)
+        ropes.CreateDisplayColorPrimvar(UsdGeom.Tokens.constant).Set([Gf.Vec3f(.018, .020, .024)])
+        sb.UsdShade.MaterialBindingAPI.Apply(ropes.GetPrim()).Bind(black_net)
         # Small knots make the four actual attachment points readable in the
         # viewport and guarantee that no edge appears to float off a board.
-        for anchor_index, anchor in enumerate(net_anchors):
+        for anchor_index, anchor in enumerate(net_corners):
             knot = UsdGeom.Sphere.Define(
                 stage, f"{NET_VISUAL_ROOT}/CornerKnot_{anchor_index}"
             )
@@ -1081,70 +989,40 @@ class CompetitionRobotArticulationBuilder:
                 if _prim and _prim.IsValid():
                     UsdGeom.Imageable(_prim).MakeInvisible()
 
-        # Chassis envelope plus a real open-top hopper.  Intake enters through
+        # Chassis envelope and enclosed hopper.            Intake enters through
         # the central throat in the +X wall; balls then remain dynamic and stack,
         # collide and jam naturally instead of being pinned to software slots.
-        # Rigid open-top ball container ("stomach"/Weidai).  FUEL is held purely
+        # Moving storage container (Weidai).  FUEL is held purely
         # by these colliders that match the real hopper boards - there are no
         # velocity "walls".  Balls fill the whole volume from just above the
-        # roller bed (HOPPER_FLOOR_Z) up to the open top, where the deformable
+        # roller bed (HOPPER_FLOOR_Z) up to the supports, where the compliant
         # net forms the lid.  The +X front is split around the intake throat.
         fz = HOPPER_FLOOR_Z
         wtop = HOPPER_WALL_TOP_M
         wcz, whz = 0.5 * (fz + wtop), 0.5 * (wtop - fz)
-        # The collision lid must be wider and flatter than the visible rope net:
-        # widen the two rear corners to the full container width (the visual
-        # trapezoid left a rear-corner gap FUEL squeezed through) and cut the sag
-        # so it seals just under the wall tops instead of dipping into the load.
-        net_collision_corners = net_corners.copy()
-        net_collision_corners[:2, 1] = np.sign(net_collision_corners[:2, 1]) * 0.35
-        net_collision_blocks = _four_corner_soft_net_collision_blocks(
-            net_collision_corners, center_sag_m=0.045, thickness_m=0.030
-        )
-        compact_net_corners = net_collision_corners.copy()
+        # Curves and compliant tiles share their knots, sag and span. The two
+        # side curtains fold flat when the roof meets the horizontal board.
+        net_suspension.build_supports(sb, self.root_path, CAD_VERTICAL_PATH, NET_SUPPORT_ROOT)
+        net_collision_blocks = _four_corner_soft_net_collision_blocks(net_corners)
+        net_collision_blocks.extend(_net_side_panels())
+        compact_net_corners = net_corners.copy()
         compact_net_corners[:2, 2] -= CAD_VERTICAL_LOWER_M
         compact_net_corners[2:, 0] -= CAD_HORIZONTAL_RETRACT_M
         compact_net_collision_blocks = _four_corner_soft_net_collision_blocks(
-            compact_net_corners, center_sag_m=0.045, thickness_m=0.030
+            compact_net_corners
         )
         base_collision_blocks = [
-            # floor just above the roller bed, ending behind the intake rollers.
-            # Thicker slab so packed FUEL cannot squeeze through at the bottom.
-            # End at x=0.32, leaving a 160 mm throat between the floor and
-            # front board for one 152 mm FUEL to turn upward after the nip.
-            _box_triangles((0.23, 0.36, 0.020), (0.09, 0.0, fz)),          # X[-0.14,0.32]
-            # Upper part of the -X wall.  The lower opening feeds the rigid
-            # three-wide staging tunnel; the tunnel itself has a closed rear,
-            # floor, roof and sides, so FUEL cannot leak into the shooter CAD.
-            _box_triangles((0.018, 0.36, 0.070), (-0.14, 0.0, 0.430)),
-            # side walls (+/-Y): thickened and overlapped into floor/back/front so
-            # the box cage has no seam gaps at the vertical corners.
-            _box_triangles((0.33, 0.018, whz), (0.18, 0.352, wcz)),
-            _box_triangles((0.33, 0.018, whz), (0.18, -0.352, wcz)),
-            # front board (+X): fully SOLID - no opening.  Its bottom edge sits
-            # just above the intake so stored FUEL never passes through the board.
-            # Capped at z=0.54 so that, retracted, it stays under the 0.565 m
-            # trench opening; the net lid (on the vertical link) seals above it.
-            _box_triangles((0.018, 0.36, 0.5 * (0.54 - 0.22)), (0.50, 0.0, 0.5 * (0.54 + 0.22))),  # z[0.22,0.54]
-            # ground intake: a horizontal roller pair right under the front board
-            # and in front of the bumper.  FUEL is drawn up BETWEEN the two rigid
-            # bottom rollers; the narrow nip stops stored balls falling back out.
-            _box_triangles((0.02, 0.34, 0.028), (0.43, 0.0, 0.155)),       # rear bottom roller
-            # Measured CAD roller centre.  The previous x=0.57 proxy extended
-            # beyond the intake model and rotated up to z=0.618 when stowed,
-            # becoming the invisible trench blocker.
-            _box_triangles((0.014, 0.34, 0.018), (0.476, 0.0, 0.151)),
-            # Solid upper machine/board behind the net.  The corrected net ties
-            # to this board's back edge at x=0.1892; only the shorter opening in
-            # front of that edge is flexible netting.
-            _box_triangles((0.1646, 0.335, 0.010), (0.0246, 0.0, 0.727)),
+            _box_triangles((.20, .36, .010), (.06, 0., fz - .010)),
+            _box_triangles((.012, .34, .087), (-.129, 0., .422)),
+            _box_triangles((.035, .018, whz), (-.115, .352, wcz)),
+            _box_triangles((.035, .018, whz), (-.115, -.352, wcz)),
+            _box_triangles((.018, .36, .120), (.507, 0., .420)),
+            _box_triangles((.1646, .335, .010), (.0246, 0., .727)),
+            # Upper rear sheet in hopper_vertical.npz, x=-154.58 to
+            # -151.58 mm. Its perforations are smaller than a FUEL ball.
+            # The lower wall already covers the feed side up to z=.509.
+            _box_triangles((.0015, .331, .090), (-.15308, 0., .640)),
         ]
-        hopper_roller_start = len(base_collision_blocks)
-        base_collision_blocks.extend(
-            _box_triangles(half, center)
-            for half, center in HOPPER_ROLLER_COLLIDERS
-        )
-        hopper_roller_stop = len(base_collision_blocks)
         upper_side_board_start = len(base_collision_blocks)
         base_collision_blocks.extend(
             _box_triangles(half, center)
@@ -1155,6 +1033,12 @@ class CompetitionRobotArticulationBuilder:
         base_collision_blocks.extend(
             _box_triangles(half, center)
             for half, center in FRONT_SIDE_POST_COLLIDERS
+        )
+        # Match the moving 582 mm sheets, continuing down to the intake
+        # guides. Only the short returns behind x = -80 mm stay fixed.
+        base_collision_blocks.extend(
+            _box_triangles((.291, .008, .194), (.209, sign * .342, .339))
+            for sign in (-1., 1.)
         )
         front_side_post_stop = len(base_collision_blocks)
         feeder_tunnel_start = len(base_collision_blocks)
@@ -1172,12 +1056,6 @@ class CompetitionRobotArticulationBuilder:
         belly_pan_start = len(base_collision_blocks)
         base_collision_blocks.append(_box_triangles(*BELLY_PAN_COLLIDER))
         belly_pan_stop = len(base_collision_blocks)
-        turret_roller_start = len(base_collision_blocks)
-        base_collision_blocks.extend(
-            _box_triangles(half, center)
-            for half, center in TURRET_ROLLER_COLLIDERS
-        )
-        turret_roller_stop = len(base_collision_blocks)
         net_collision_start = len(base_collision_blocks)
         net_collision_stop = net_collision_start + len(net_collision_blocks)
         compact_net_start = net_collision_stop
@@ -1187,7 +1065,6 @@ class CompetitionRobotArticulationBuilder:
             + compact_net_collision_blocks + bumper_blocks
         )
         chassis_collider_count = compact_net_stop
-        UsdGeom.Xform.Define(stage, NET_EXTENDED_COLLIDER_ROOT)
         UsdGeom.Xform.Define(stage, NET_COMPACT_COLLIDER_ROOT)
 
         bumper_physics = sb.UsdShade.Material.Define(
@@ -1199,6 +1076,33 @@ class CompetitionRobotArticulationBuilder:
         bumper_api.CreateStaticFrictionAttr(0.30)
         bumper_api.CreateDynamicFrictionAttr(0.22)
         bumper_api.CreateRestitutionAttr(0.10)
+        # A smooth facing on the lower edge lets compressed foam slide.
+        # The default average would largely inherit the grip of FUEL rubber.
+        sb.PhysxSchema.PhysxMaterialAPI.Apply(
+            bumper_physics.GetPrim()).CreateFrictionCombineModeAttr("min")
+        skirt = sb.UsdShade.Material.Define(stage, "/World/PhysicsMaterials/UnderbodyLip")
+        face = UsdPhysics.MaterialAPI.Apply(skirt.GetPrim())
+        face.CreateStaticFrictionAttr(.16)
+        face.CreateDynamicFrictionAttr(.12)
+        face.CreateRestitutionAttr(0.)
+        flex = sb.PhysxSchema.PhysxMaterialAPI.Apply(skirt.GetPrim())
+        flex.CreateFrictionCombineModeAttr("min")
+        # Effective contact stiffness and damping, pending physical calibration.
+        flex.CreateCompliantContactStiffnessAttr(3200.)
+        flex.CreateCompliantContactDampingAttr(65.)
+        rubber = (.028, .033, .038, 1.)
+        finish = sb._preview_material("underbody_lip", rubber)
+        rails = list(underbody_rails())
+        for idx, (half, center) in enumerate(rails):
+            lip = sb._mesh(f"{self.chassis_path}/Underbody/Lip_{idx}",
+                           _box_triangles(half, center), rubber, collision=True)
+            UsdPhysics.MeshCollisionAPI.Apply(lip).CreateApproximationAttr("convexHull")
+            contact = sb.PhysxSchema.PhysxCollisionAPI.Apply(lip)
+            contact.CreateContactOffsetAttr(.004)
+            contact.CreateRestOffsetAttr(.001)
+            binding = sb.UsdShade.MaterialBindingAPI.Apply(lip)
+            binding.Bind(finish)
+            binding.Bind(skirt, materialPurpose="physics")
         net_physics = sb.UsdShade.Material.Define(
             stage, "/World/PhysicsMaterials/RobotStorageNet"
         )
@@ -1206,10 +1110,8 @@ class CompetitionRobotArticulationBuilder:
         net_api.CreateStaticFrictionAttr(0.38)
         net_api.CreateDynamicFrictionAttr(0.28)
         net_api.CreateRestitutionAttr(0.06)
-        # Elastic net: soft compliant contact (~20x softer than the near-rigid
-        # FUEL pile) so a ball pushing up SINKS into the net and the net springs
-        # it back, instead of hitting a rigid lid.  The give also lets the pile
-        # bulge the net upward, so a few more balls fit under it.
+        # The damped net material yields under the FUEL pile. The rendered
+        # ropes follow local compression using the cached ball sensors.
         try:
             net_physx = sb.PhysxSchema.PhysxMaterialAPI.Apply(net_physics.GetPrim())
             net_physx.CreateCompliantContactStiffnessAttr(12000.0)
@@ -1219,25 +1121,12 @@ class CompetitionRobotArticulationBuilder:
         for index, triangles in enumerate(collision_blocks):
             if index == 4:
                 collider_path = f"{CAD_HORIZONTAL_PATH}/Colliders/FrontBoard"
-            elif index == 1:
-                # This rear closure already tops out at 0.50 m (trench-safe).
-                # Lowering it swept directly through both staged FUEL rows and
-                # hard-stopped the vertical link halfway through compact mode.
+            elif index in (1, 2, 3):
                 collider_path = f"{CAD_HOPPER_BASE_PATH}/Colliders/Wall_{index}"
-            elif index in (2, 3):
-                # Lower side walls start at the roller bed (z=0.145) and are
-                # fixed.  Moving them down made their bottom hit the field after
-                # exactly 0.145 m, hard-stopping the upper mechanism early.
-                collider_path = f"{CAD_HOPPER_BASE_PATH}/Colliders/Wall_{index}"
-            elif index in (5, 6):
-                collider_path = f"{CAD_INTAKE_PATH}/Colliders/Intake_{index}"
-            elif index == 7:
+            elif index == 5:
                 collider_path = f"{CAD_VERTICAL_PATH}/Colliders/UpperBoard"
-            elif hopper_roller_start <= index < hopper_roller_stop:
-                collider_path = (
-                    f"{CAD_HOPPER_BASE_PATH}/Colliders/"
-                    f"Roller_{index-hopper_roller_start:02d}"
-                )
+            elif index == 6:
+                collider_path = f"{CAD_VERTICAL_PATH}/Colliders/UpperRearSheet"
             elif upper_side_board_start <= index < upper_side_board_stop:
                 # These are the two tall upper hopper sheets.  They ride the
                 # vertical link and therefore lower below trench clearance in
@@ -1253,18 +1142,7 @@ class CompetitionRobotArticulationBuilder:
                 )
             elif feeder_tunnel_start <= index < feeder_tunnel_stop:
                 feeder_index = index - feeder_tunnel_start
-                if feeder_index == 0:
-                    # The roller bed is chassis-fixed.  Parenting its z=0.143 m
-                    # floor to a -0.140 m shooter stroke drove the collider
-                    # below the field and lifted the whole robot in compact mode.
-                    collider_path = (
-                        f"{CAD_HOPPER_BASE_PATH}/Colliders/FeederTunnelFloor"
-                    )
-                else:
-                    collider_path = (
-                        f"{CAD_SHOOTER_RETRACT_PATH}/Colliders/"
-                        f"FeederTunnel_{feeder_index:02d}"
-                    )
+                collider_path = f"{CAD_HOPPER_BASE_PATH}/Colliders/FeederTunnel_{feeder_index:02d}"
             elif shooter_cage_start <= index < shooter_cage_stop:
                 collider_path = (
                     f"{CAD_SHOOTER_RETRACT_PATH}/Colliders/"
@@ -1272,21 +1150,18 @@ class CompetitionRobotArticulationBuilder:
                 )
             elif belly_pan_start <= index < belly_pan_stop:
                 collider_path = f"{self.chassis_path}/Colliders/BellyPan"
-            elif turret_roller_start <= index < turret_roller_stop:
-                collider_path = (
-                    f"{self.chassis_path}/Colliders/"
-                    f"TurretRoller_{index-turret_roller_start:02d}"
-                )
             elif net_collision_start <= index < net_collision_stop:
                 # The net lid also rides the vertical link so it drops below the
                 # trench height when compact instead of staying up at 0.73 m.
-                collider_path = f"{CAD_VERTICAL_PATH}/NetColliders/C{index-net_collision_start:02d}"
+                tile = index - net_collision_start
+                panel = net_suspension.panel_for_tile(tile)
+                parent = (f"{NET_SUPPORT_ROOT}/{panel.name}" if panel else
+                          f"{CAD_VERTICAL_PATH}/NetColliders")
+                collider_path = f"{parent}/C{tile:02d}"
             elif compact_net_start <= index < compact_net_stop:
                 collider_path = f"{NET_COMPACT_COLLIDER_ROOT}/C{index-compact_net_start:02d}"
             else:
                 collider_path = f"{self.chassis_path}/Colliders/C{index:02d}"
-            if index in (5, 6):
-                triangles = triangles - CAD_INTAKE_PIVOT
             prim = sb._mesh(
                 collider_path,
                 triangles,
@@ -1315,6 +1190,9 @@ class CompetitionRobotArticulationBuilder:
             if compact_net_start <= index < compact_net_stop:
                 UsdPhysics.CollisionAPI.Apply(prim).CreateCollisionEnabledAttr(False)
 
+        if not use_split_cad:
+            raise RuntimeError("Driven rollers require the split competition CAD mechanisms")
+        build_rollers(sb, self.root_path, CAD_INTAKE_PIVOT)
         wheel_material = sb.UsdShade.Material.Define(
             stage, "/World/PhysicsMaterials/CompetitionRobotWheelRubber"
         )
@@ -1324,8 +1202,7 @@ class CompetitionRobotArticulationBuilder:
         wheel_api.CreateRestitutionAttr(0.0)
 
         for name in MODULE_ORDER:
-            mx, my = MODULE_POSITIONS[name]
-            module_center = (float(mx), float(my), WHEEL_RADIUS_M)
+            module_center = cad_module_center(name)
             steer_path = f"{self.root_path}/module_{name}"
             steer = UsdGeom.Xform.Define(stage, steer_path)
             steer.AddTranslateOp().Set(Gf.Vec3d(*module_center))
@@ -1387,7 +1264,8 @@ class CompetitionRobotArticulationBuilder:
             "robot_visual_triangles": int(robot_visual_faces),
             "robot_split_cad_mechanisms": bool(use_split_cad),
             "robot_visual_vertices": int(len(vertices)),
-            "robot_chassis_colliders": len(collision_blocks),
+            "robot_chassis_colliders": len(collision_blocks) + len(rails),
+            "robot_underbody_rails": len(rails),
             "robot_bumper_assemblies": 2,
             "robot_bumper_collision_pads": len(bumper_blocks),
             "robot_bumper_zone_m": [BUMPER_BOTTOM_M, BUMPER_TOP_M],
@@ -1398,16 +1276,20 @@ class CompetitionRobotArticulationBuilder:
             "robot_camera_rate_hz": CAMERA_RATE_HZ,
             "robot_camera_rig_revision": CAMERA_RIG_REVISION,
             "robot_camera_baseline": list(CAMERA_BASELINE_NAMES),
+            "robot_camera_surround": list(CAMERA_SURROUND_NAMES),
+            "robot_camera_surround_revision": CAMERA_SURROUND_REVISION,
             "robot_camera_ablation": list(CAMERA_ABLATION_NAMES),
             "robot_camera_max_envelope_z_m": max(
                 float(spec["compact_top_m"])
                 for spec in CAMERA_RIG.values()
             ),
-            "robot_storage_net": "folding triangular white side net + sloped black top net",
+            "robot_storage_net": "gravity-suspended rope roof with six spring sections and two yielding sides",
             "robot_storage_motion": "reference-style four-bar compact -> raised horizontal carriage; intake below",
             "robot_storage_height_m": [STORAGE_LOWERED_TOP_M, STORAGE_EXTENDED_TOP_M],
             "robot_trench_clearance_m": 22.25 * 0.0254,
             "robot_wheels": 4,
+            "powered_rollers": len(ROLLERS),
+            "physics_contract": GUARDED_PHYSICS_CONTRACT,
             "robot_mass_kg": ROBOT_MASS_KG,
             "robot_articulated": True,
             "robot_drive": "competition four-module swerve",
@@ -1425,14 +1307,26 @@ def _ramped_turn_scale(speed_scale: float) -> float:
 
 
 class CompetitionRobotController:
+    # Policy trials may raise translation independently of the yaw calibration.
+    # The default keyboard and solo control paths retain their existing mapping.
+    keyboard_translation_scale = KEYBOARD_TRANSLATION_SCALE
+
     def __init__(
         self,
         alliance_lock: str | None = None,
         usd_root_path: str = ROBOT_ROOT_PATH,
+        guarded: bool = True,
     ):
         if alliance_lock is not None and alliance_lock not in HUB_TARGETS:
             raise ValueError(f"unknown alliance lock: {alliance_lock!r}")
         self.alliance_lock = alliance_lock
+        self.large_hopper = False
+        self.score_roller_scale = 1.0
+        self.compressed_shot = None
+        self.sender_commands = None
+        self.match_ferry = False
+        self.ferry_target_y_m = self.ferry_lane_x_m = 0.
+        self.fold_drive = FOLD_DRIVE if guarded else LEGACY_FOLD_DRIVE
         # Vectorized RL clones the robot under /World/envs/env_i/...; every
         # absolute USD path the controller touches is rebased onto this root
         # so mechanism visuals and the net collision swap hit THIS robot.
@@ -1452,16 +1346,14 @@ class CompetitionRobotController:
         self.magazine: list[int] = []
         self.captured_indices: set[int] = set()
         self.intake_transit: dict[int, int] = {}
-        self.intake_lane_y: dict[int, float] = {}
-        self.intake_release_target: dict[int, np.ndarray] = {}
         self.feeder_queue: list[int] = []
         self.pen_reserved: set[int] = set()
         self.intake_on = False
+        self.intake_retry_enabled = True
         self.last_shot_time = -1.0
         self.last_aim_solution: dict[str, Any] = {}
         self.shots_fired = 0
         self.balls_collected = 0
-        self.barrels = SHOOTER_LANES
         self.volleys_fired = 0
         self.last_fired_indices: list[int] = []
         self._muzzle_watch: set[int] = set()
@@ -1475,12 +1367,46 @@ class CompetitionRobotController:
         self.container_extension = 1.0
         self.mechanism_phase = "DEPLOYED"
         self.mechanism_transitions = 0
+        self._last_rope_points: np.ndarray | None = None
+        self._slides_in_motion = False
         self._net_collision_compact: bool | None = None
         self.compact_feeder_ready = True
-        self._batch_wait_started: float | None = None
-        self._volley_target_count: int | None = None
-        self._shooter_rng = random.Random(2026)
-        self._next_shot_gap_s = SHOOTER_COOLDOWN_S
+        self._net_indices: list[int] = []
+        self._motor_indices: dict[str, int] = {}
+        self._reset_motors()
+
+    def _reset_motors(self) -> None:
+        self._feed = False
+        self.pickup_clear_request = False
+        self.slide_relief = False
+        self.allow_loaded_clear = False
+        self.pickup_prespin = False
+        self._pickup_wait_ticks = 0
+        self._wheel_mps = 0.0
+        self._guide_mps = GUIDE_BASE_MPS
+        self._intake_stall_s = 0.
+        self._pitch_deg = 90.0
+        self._muzzle_watch = set()
+        self._previous_local: np.ndarray | None = None
+        self._shot_events: list[int] = []
+        self._shot_modes: list[str] = []
+        self._wheel_mode = self._watched_mode = "score"
+        self._ferry_release_until = -1.
+        self.last_ferry_feed_xy = None
+        self._single_started_s = None
+        self._locked_hub: str | None = None
+        self._score_hub: str | None = None
+        self._score_start_load: int | None = None
+        self._ticks_from_first_exit: int | None = None
+        self._coast_ticks = 0
+        self._feed_ticks = 0
+        self._clear_bridge = False
+        self.throat_retry_enabled = False
+        self.throat_pulses = 0
+        self._throat_id = None
+        self._throat_ticks = 0
+        self._clear_throat = False
+        self.compact_feeder_ready = True
 
     def initialize(self, articulation: Any) -> None:
         self.articulation = articulation
@@ -1493,6 +1419,16 @@ class CompetitionRobotController:
         ):
             if joint_name in names:
                 self._mechanism_indices[joint_name] = names.index(joint_name)
+        required = [r.joint for r in ROLLERS] + ["hood_pitch", "throat_gate", "bed_tilt"]
+        net_joints = [s.name for s in net_suspension.SUPPORTS]
+        missing = set(required + net_joints) - set(names)
+        if missing:
+            raise RuntimeError(
+                "Template lacks physical roller joints. Rebuild with "
+                "scripts/rl/export_env_template.py and select the new USD via --template."
+            )
+        self._net_indices = [names.index(name) for name in net_joints]
+        self._motor_indices = {name: names.index(name) for name in required}
         count = len(names)
         kps = np.zeros(count, dtype=np.float32)
         kds = np.zeros(count, dtype=np.float32)
@@ -1500,15 +1436,32 @@ class CompetitionRobotController:
             kps[index], kds[index] = 220.0, 22.0
         for index in self._drive_indices.values():
             kps[index], kds[index] = 0.0, 12.0
-        for index in self._mechanism_indices.values():
-            kps[index], kds[index] = 3200.0, 180.0
+        for name, index in self._mechanism_indices.items():
+            kps[index], kds[index] = self.fold_drive[:2] if name == "intake_fold" else (3200., 180.)
+        for i, support in zip(self._net_indices, net_suspension.SUPPORTS):
+            kps[i], kds[i] = support.stiffness, support.damping
+        # A four-wide row loads the common drum at once. Recover axle speed
+        # and hood position under that load without raising torque limits.
+        for roller in ROLLERS:
+            gain = 1.5 if roller.name == "launch_rear" else .45 if roller.group == "launch" else .35
+            kds[self._motor_indices[roller.joint]] = gain
+        hood = self._motor_indices["hood_pitch"]
+        kps[hood], kds[hood] = 1350., 10.
+        gate, bed = self._motor_indices["throat_gate"], self._motor_indices["bed_tilt"]
+        kps[gate], kds[gate] = 8500., 75.
+        kps[bed], kds[bed] = 400., 10.
         controller = articulation.get_articulation_controller()
         controller.set_gains(kps=kps, kds=kds)
         efforts = np.full(count, 9.0, dtype=np.float32)
         for index in self._steer_indices.values():
             efforts[index] = 45.0
-        for index in self._mechanism_indices.values():
-            efforts[index] = 2600.0
+        for name, index in self._mechanism_indices.items():
+            efforts[index] = self.fold_drive[2] if name == "intake_fold" else 2600.
+        for roller in ROLLERS:
+            efforts[self._motor_indices[roller.joint]] = roller.torque_nm
+        efforts[hood] = 50.
+        efforts[gate], efforts[bed] = 120., 20.
+        efforts[self._net_indices] = 60.
         try:
             controller.set_max_efforts(efforts)
         except AttributeError:
@@ -1525,8 +1478,6 @@ class CompetitionRobotController:
         self.magazine = []
         self.captured_indices = set()
         self.intake_transit.clear()
-        self.intake_lane_y.clear()
-        self.intake_release_target.clear()
         self.feeder_queue = []
         self.pen_reserved = set()
         self._muzzle_watch = set()
@@ -1538,9 +1489,8 @@ class CompetitionRobotController:
         self.volleys_fired = 0
         self.retention_corrections = 0
         self.last_fired_indices = []
-        self._batch_wait_started = None
-        self._volley_target_count = None
-        self._next_shot_gap_s = SHOOTER_COOLDOWN_S
+        self._reset_motors()
+        self._command_rollers()
         # drive slew memory (field velocity + omega ramps)
         self._driver_field_velocity = np.zeros(2, dtype=np.float32)
         self._driver_omega = 0.0
@@ -1568,6 +1518,7 @@ class CompetitionRobotController:
         self.container_extension = value
         self.intake_extension = value
         self.intake_on = bool(extended)
+        self._slides_in_motion = False
         self.mechanism_phase = "DEPLOYED" if extended else "COMPACT"
         if self.articulation is not None and self._mechanism_indices:
             positions = self._np(self.articulation.get_joint_positions()).astype(
@@ -1581,12 +1532,19 @@ class CompetitionRobotController:
             }
             for name, index in self._mechanism_indices.items():
                 positions[index] = float(targets[name])
+            # A stationary swerve command still chooses 0 or pi from the
+            # measured angle. Stage all modules at the same physical pose so
+            # the previous episode cannot change the first steering target.
+            zero_joints = (*self._steer_indices.values(), *self._drive_indices.values(),
+                           *self._motor_indices.values(), *self._net_indices)
+            for index in zero_joints:
+                positions[index] = 0.
             self.articulation.set_joint_positions(positions)
             try:
                 velocities = self._np(
                     self.articulation.get_joint_velocities()
                 ).astype(np.float32, copy=True)
-                for index in self._mechanism_indices.values():
+                for index in (*self._mechanism_indices.values(), *zero_joints):
                     velocities[index] = 0.0
                 self.articulation.set_joint_velocities(velocities)
             except (AttributeError, RuntimeError):
@@ -1642,17 +1600,33 @@ class CompetitionRobotController:
         """Drive the split full-CAD assemblies and their flexible net."""
         try:
             import omni.usd
-            from pxr import Gf, UsdPhysics
+            from pxr import Gf, UsdPhysics, Vt
 
             stage = omni.usd.get_context().get_stage()
             # The rendered ropes deform continuously, while collision uses two
             # closed tiled surfaces.  Swap to the correctly shortened compact
             # surface during contraction; leaving the extended surface active
             # gives the invisible net the wrong +X footprint under the trench.
-            compact_collision = self.container_extension < 0.5
+            joints = None
+            horizontal_offset = -CAD_HORIZONTAL_RETRACT_M * (1.0 - self.container_extension)
+            vertical_offset = -CAD_VERTICAL_LOWER_M * (1.0 - self.container_extension)
+            if (0. < self.container_extension < 1. or self._slides_in_motion) and (
+                "horizontal_retract" in self._mechanism_indices
+                and "vertical_lower" in self._mechanism_indices
+            ):
+                # The slides lag the command. Sample while travelling, including
+                # the settling tail. Avoid another readback at steady state.
+                joints = self._np(self.articulation.get_joint_positions())
+                dx = float(joints[self._mechanism_indices["horizontal_retract"]])
+                dz = float(joints[self._mechanism_indices["vertical_lower"]])
+                self._slides_in_motion = max(abs(dx - horizontal_offset), abs(dz - vertical_offset)) > .002
+                horizontal_offset, vertical_offset = dx, dz
+            compact_collision = horizontal_offset < -.5 * CAD_HORIZONTAL_RETRACT_M
             if compact_collision != self._net_collision_compact:
                 for root_path, enabled in (
                     (self._p(f"{CAD_VERTICAL_PATH}/NetColliders"), not compact_collision),
+                    *((self._p(f"{NET_SUPPORT_ROOT}/{sp.name}"), not compact_collision)
+                      for sp in net_suspension.SUPPORTS),
                     (self._p(NET_COMPACT_COLLIDER_ROOT), compact_collision),
                 ):
                     root = stage.GetPrimAtPath(root_path)
@@ -1664,22 +1638,21 @@ class CompetitionRobotController:
                         ).GetCollisionEnabledAttr()
                         if enabled_attr:
                             enabled_attr.Set(bool(enabled))
+                        if self.large_hopper and child.GetName() == "FrontCurtain":
+                            child.GetAttribute("visibility").Set(
+                                "inherited" if enabled else "invisible")
                 self._net_collision_compact = compact_collision
-            side, top, linkage, t = _storage_curve_segments(self.storage_position)
-            for path, segments in (
-                (self._p(STORAGE_SIDE_NET_PATH), side),
-                (self._p(STORAGE_TOP_NET_PATH), top),
-                (self._p(STORAGE_LINKAGE_PATH), linkage),
-            ):
-                points = [Gf.Vec3f(*point) for segment in segments for point in segment]
-                proc_prim = stage.GetPrimAtPath(path)
-                if proc_prim and proc_prim.IsValid():
-                    proc_prim.GetAttribute("points").Set(points)
-
-            # Full CAD movement is driven by articulation joints (never by
-            # rewriting collision Xforms, which invalidates PhysX tensor views).
-            horizontal_offset = -CAD_HORIZONTAL_RETRACT_M * (1.0 - self.container_extension)
-            vertical_offset = -CAD_VERTICAL_LOWER_M * (1.0 - self.container_extension)
+            if INCLUDE_PROCEDURAL_MECHANISMS:
+                side, top, linkage, _ = _storage_curve_segments(self.storage_position)
+                for path, segments in (
+                    (self._p(STORAGE_SIDE_NET_PATH), side),
+                    (self._p(STORAGE_TOP_NET_PATH), top),
+                    (self._p(STORAGE_LINKAGE_PATH), linkage),
+                ):
+                    points = [Gf.Vec3f(*point) for segment in segments for point in segment]
+                    proc_prim = stage.GetPrimAtPath(path)
+                    if proc_prim and proc_prim.IsValid():
+                        proc_prim.GetAttribute("points").Set(points)
 
             # Chassis-local net: high/rear knots follow the vertical link; low/
             # front knots follow the horizontal link.  No inherited transform or
@@ -1688,20 +1661,36 @@ class CompetitionRobotController:
             net_corners = NET_EXTENDED_CORNERS.copy()
             net_corners[:2, 2] += vertical_offset
             net_corners[2:, 0] += horizontal_offset
-            net_segments, _ = _four_corner_soft_net_segments(net_corners)
+            net_motion = {}
+            if self.large_hopper:
+                from frc_rebuilt.rl.hopper import measured_corners, SAG_M
+                net_corners = measured_corners(horizontal_offset, vertical_offset)
+                if not compact_collision:
+                    net_motion["sag_m"] = SAG_M
+            if self._net_indices and not compact_collision:
+                if joints is None:
+                    joints = self._np(self.articulation.get_joint_positions())
+                dz, dy = net_suspension.deflections(joints[self._net_indices])
+                net_motion.update(roof_dz=dz, side_dy=dy)
+            points = rope_points(net_corners, self._previous_local, **net_motion)
+            # Most frames have a stationary roof with no contact. Avoid
+            # uploading the identical curves through USD and Fabric twice.
+            if (self.intake_extension == 1. and self._last_rope_points is not None
+                    and np.max(np.abs(points - self._last_rope_points)) < .00025):
+                return
+            self._last_rope_points = points if self.intake_extension == 1. else None
             rope_path = self._p(f"{NET_VISUAL_ROOT}/Ropes")
-            net_points = [
-                Gf.Vec3f(float(point[0]), float(point[1]), float(point[2]))
-                for segment in net_segments for point in segment
-            ]
             rope_prim = stage.GetPrimAtPath(rope_path)
             if rope_prim and rope_prim.IsValid():
-                rope_prim.GetAttribute("points").Set(net_points)
+                rope_prim.GetAttribute("points").Set(Vt.Vec3fArray.FromNumpy(points))
             # PhysX Fabric renders curves from its own flatcache buffers and
             # ignores the plain USD point write above, so push the same geometry
             # through the runtime (usdrt) stage so the top edge actually deforms.
             try:
-                from usdrt import Usd as _RtUsd, Vt as _RtVt, Gf as _RtGf, Sdf as _RtSdf
+                from usdrt import Gf as _RtGf
+                from usdrt import Sdf as _RtSdf
+                from usdrt import Usd as _RtUsd
+                from usdrt import Vt as _RtVt
 
                 _rt = _RtUsd.Stage.Attach(omni.usd.get_context().get_stage_id())
                 _rope = _rt.GetPrimAtPath(_RtSdf.Path(rope_path))
@@ -1712,7 +1701,7 @@ class CompetitionRobotController:
                             _RtVt.Vec3fArray(
                                 [
                                     _RtGf.Vec3f(float(p[0]), float(p[1]), float(p[2]))
-                                    for segment in net_segments for p in segment
+                                    for p in points
                                 ]
                             )
                         )
@@ -1767,10 +1756,16 @@ class CompetitionRobotController:
         else:
             # RobotContainer.cpp first opens the storage for clearance, then
             # retracts intake to 0.03, and only then closes Weidai to 0.02.
-            if not self.compact_feeder_ready:
+            # The bridge travels through part of the folded crest's sweep.
+            # Wait for the physical shaft, even if the hopper is already empty.
+            bed = self._motor_indices.get("bed_tilt")
+            folding = self.intake_extension > 0.
+            bed_raised = (folding and bed is not None and
+                          float(self._np(self.articulation.get_joint_positions())[bed])
+                          < -math.radians(.5))
+            if not self.compact_feeder_ready or bed_raised:
                 # Do not sweep the retracting front board through loose FUEL.
-                # Up to eight balls must first reach the rigid pre-shot tunnel;
-                # a fuller robot must shoot down before trench mode is possible.
+                # Clear the front rollers before closing the container.
                 self.mechanism_phase = "FEEDER_STAGING"
             elif self.container_extension < 1.0 and self.intake_extension > 0.0:
                 self.mechanism_phase = "PREP_CLEARANCE"
@@ -1788,6 +1783,16 @@ class CompetitionRobotController:
         )
         self._apply_mechanism_visuals()
         self._command_mechanism_joints()
+        # An occupied throat and high-level beam, with no new entries
+        # while stationary, mean the pickup is compressing a packed pile.
+        # Advance on control ticks only, never on extra occupancy polls.
+        if (self.intake_on and self.intake_deployed and self.intake_transit
+                and not self._feed and self._previous_local is not None
+                and any(self._previous_local[i, 2] > .60 for i in self.magazine)
+                and np.linalg.norm(self.chassis_velocity()[0][:2]) < .22):
+            self._intake_stall_s += dt
+        else:
+            self._intake_stall_s = 0.
         return self.storage_position
 
     def _command_mechanism_joints(self) -> None:
@@ -1854,7 +1859,7 @@ class CompetitionRobotController:
         ) * (MAX_WHEEL_SPEED_MPS * DRIVER_SPEED_RATE * (
             float(speed_scale)
             if speed_scale is not None
-            else (KEYBOARD_TRANSLATION_SCALE if keyboard_scale else 1.0)
+            else (self.keyboard_translation_scale if keyboard_scale else 1.0)
         ))
         delta = target_field - self._driver_field_velocity
         limit = (
@@ -1914,10 +1919,9 @@ class CompetitionRobotController:
         self.captured_indices = set(self.magazine)
         self.pen_reserved = set(self.magazine)
         self.intake_transit.clear()
-        self.intake_lane_y.clear()
-        self.intake_release_target.clear()
         self.feeder_queue.clear()
-        self.compact_feeder_ready = not self.magazine
+        self._reset_motors()
+        self._command_rollers()
         if not self.magazine:
             return
         position, orientation = self.chassis_pose()
@@ -1929,335 +1933,170 @@ class CompetitionRobotController:
         fuel_view.set_linear_velocities(zeros, indices=indices)
         fuel_view.set_angular_velocities(zeros, indices=indices)
 
-    def sync_magazine(self, fuel_view: Any) -> None:
-        """Detect dynamic balls physically inside the hopper; never move them."""
-        position, orientation = self.chassis_pose()
-        rotation = quat_wxyz_to_matrix(orientation)
-        raw, _ = fuel_view.get_world_poses()
-        balls = self._np(raw).astype(np.float32)
-        local = (balls - position) @ rotation
-        # Detection uses the full swept envelope, so folding the flexible net
-        # never makes an already captured rigid body disappear from inventory.
-        inside = np.all((local >= HOPPER_MIN_LOCAL) & (local <= HOPPER_MAX_LOCAL), axis=1)
-        detected = [int(i) for i in np.flatnonzero(inside) if int(i) not in self.intake_transit]
-        self.captured_indices.update(detected)
-        stored = [i for i in self.captured_indices if i not in self.intake_transit]
-        previous_order = [i for i in self.magazine if i in stored]
-        self.magazine = previous_order + [i for i in stored if i not in previous_order]
-        self.pen_reserved = set(self.magazine) | set(self.intake_transit)
+    @property
+    def intake_retry_phase(self) -> str:
+        """Let a packed entrance relax, then retry pickup for a bounded time.
 
-        # FUEL is contained purely by the rigid hopper colliders now - there are
-        # no velocity "walls".  Captured balls settle physically anywhere inside
-        # the machine, filling the whole bottom + top volume, and nothing is
-        # teleported or clamped by code.
+        The existing stall clock resets on new entries or motion. Repeated
+        roller commands and occupancy polls never advance this sequence.
+        """
+        # Keep nominal tick boundaries stable at both 30 and 60 Hz.
+        elapsed = self._intake_stall_s - INTAKE_STALL_S + 1e-9
+        if (elapsed < 0 or self._feed or not self.intake_on
+                or not self.intake_deployed or not self.intake_transit):
+            return "idle"
+        if (not self.intake_retry_enabled or self.storage_target != STORAGE_EXTENDED_POSITION
+                or self.state_machine.emergency_stop or self.state_machine.wants_fire):
+            return "blocked"
+        attempt, offset = divmod(elapsed, INTAKE_RELIEF_S + INTAKE_RETRY_S)
+        if attempt >= INTAKE_MAX_RETRIES:
+            return "blocked"
+        return "relief" if offset < INTAKE_RELIEF_S else "retry"
 
-    def _sync_intake_transit(self, fuel_view: Any, dt_s: float) -> int:
-        """Move captured balls through the FRC-style force-zone conveyor."""
-        if not self.intake_transit:
-            return 0
-        robot_position, orientation = self.chassis_pose()
-        rotation = quat_wxyz_to_matrix(orientation)
-        chassis_linear, _ = self.chassis_velocity()
-        raw, _ = fuel_view.get_world_poses()
-        balls = self._np(raw).astype(np.float32)
-        all_local = (balls - robot_position) @ rotation
-        completed: list[int] = []
-        release_final = len(INTAKE_PATH_LOCAL) - 1
-        release_approach = release_final - 1
-        for index, waypoint in list(self.intake_transit.items()):
-            local = all_local[index]
-            if waypoint >= release_approach:
-                target = self.intake_release_target.get(index)
-                if target is None:
-                    target = self._choose_intake_release_target(
-                        all_local, index, self.intake_lane_y.get(index, float(local[1]))
-                    )
-                    if target is None:
-                        # Once all preferred indexer cells are occupied, a ball
-                        # that has physically crossed the front board is already
-                        # in the hopper.  Release it in place so the compliant
-                        # foam/net contacts find a natural packed position.
-                        # Balls still outside the throat remain a real jam.
-                        if (
-                            float(local[0]) <= 0.43
-                            and abs(float(local[1])) <= 0.29
-                            and float(local[2]) >= 0.24
-                        ):
-                            completed.append(index)
-                        continue
-                    self.intake_release_target[index] = target
-                target = target.copy()
-                if waypoint == release_approach:
-                    # Traverse above the solid roller bank first, then descend
-                    # vertically into the selected dynamic-pile cell.
-                    target[2] = max(float(target[2]), 0.340)
-            else:
-                target = INTAKE_PATH_LOCAL[waypoint].copy()
-                target[1] = self.intake_lane_y.get(index, float(local[1]))
-            delta = target - local
-            distance = float(np.linalg.norm(delta))
-            if distance < 0.09:
-                retargeted = False
-                if waypoint == release_final:
-                    # A blocked hopper entrance must stall the roller instead
-                    # of position-driving another ball into the pile and
-                    # pressurising the body.  A destination can become occupied
-                    # after it was reserved because released FUEL remains fully
-                    # dynamic, so first try another free indexer destination.
-                    other_indices = [
-                        i for i in range(len(balls))
-                        if i != index and i not in self.intake_transit
-                    ]
-                    if other_indices:
-                        clearance = np.linalg.norm(
-                            all_local[np.asarray(other_indices, dtype=np.int32)] - target,
-                            axis=1,
-                        )
-                        if float(clearance.min()) < FUEL_RELEASE_CLEARANCE_M:
-                            replacement = self._choose_intake_release_target(
-                                all_local,
-                                index,
-                                self.intake_lane_y.get(index, float(local[1])),
-                            )
-                            if replacement is None:
-                                if (
-                                    -0.10 <= float(local[0]) <= 0.43
-                                    and abs(float(local[1])) <= 0.29
-                                    and 0.24 <= float(local[2]) <= 0.66
-                                ):
-                                    # The ball has reached the physical pile
-                                    # under the net; release it where contact
-                                    # forces stopped it instead of pushing the
-                                    # soft lid toward an idealized grid point.
-                                    completed.append(index)
-                                continue
-                            self.intake_release_target[index] = replacement
-                            target = replacement.copy()
-                            delta = target - local
-                            distance = float(np.linalg.norm(delta))
-                            retargeted = True
-                if not retargeted:
-                    waypoint += 1
-                    self.intake_transit[index] = waypoint
-                    if waypoint >= len(INTAKE_PATH_LOCAL):
-                        completed.append(index)
-                        continue
-                    if waypoint >= release_approach:
-                        target = self.intake_release_target.get(index)
-                        if target is None:
-                            target = self._choose_intake_release_target(
-                                all_local, index, self.intake_lane_y.get(index, float(local[1]))
-                            )
-                            if target is None:
-                                continue
-                            self.intake_release_target[index] = target
-                        target = target.copy()
-                        if waypoint == release_approach:
-                            target[2] = max(float(target[2]), 0.340)
-                    else:
-                        target = INTAKE_PATH_LOCAL[waypoint].copy()
-                        target[1] = self.intake_lane_y.get(index, float(local[1]))
-                    delta = target - local
-                    distance = float(np.linalg.norm(delta))
-            # Position-drive the ball along the intake path so it is carried UP
-            # between the two bottom rollers reliably.  A velocity-only pull is
-            # fought by the rigid roller nip and stalls, so step the ball's pose
-            # directly along the path (the path passes through the nip) and let it
-            # go dynamic again once it is released among the stored FUEL.
-            conveyor_speed = (
-                INTAKE_INDEX_SPEED_MPS
-                if waypoint >= release_approach
-                else INTAKE_PULL_SPEED_MPS
-            )
-            step = min(distance, conveyor_speed * max(float(dt_s), 1e-3))
-            new_local = local + delta / max(distance, 1e-6) * step
-            new_world = robot_position + rotation @ new_local
-            indices = np.asarray([index], dtype=np.int32)
-            fuel_view.set_world_poses(positions=new_world[None, :].astype(np.float32), indices=indices)
-            fuel_view.set_linear_velocities(chassis_linear[None, :].astype(np.float32), indices=indices)
-        for index in completed:
-            self.intake_transit.pop(index, None)
-            self.intake_lane_y.pop(index, None)
-            self.intake_release_target.pop(index, None)
-            self.captured_indices.add(index)
-            self.balls_collected += 1
-            indices = np.asarray([index], dtype=np.int32)
-            fuel_view.set_linear_velocities(
-                chassis_linear[None, :].astype(np.float32), indices=indices
-            )
-        self.sync_magazine(fuel_view)
-        return len(completed)
-
-    def _choose_intake_release_target(
-        self, all_local: np.ndarray, index: int, intake_y: float
-    ) -> np.ndarray | None:
-        """Choose a free low-to-high indexer destination without overlap."""
-        occupied_indices = [
-            i for i in range(len(all_local))
-            if i != index and i not in self.intake_transit
-        ]
-        occupied = (
-            all_local[np.asarray(occupied_indices, dtype=np.int32)]
-            if occupied_indices
-            else np.empty((0, 3), dtype=np.float32)
-        )
-        reserved = [
-            target for other, target in self.intake_release_target.items()
-            if other != index
-        ]
-        if reserved:
-            occupied = np.concatenate(
-                [occupied, np.asarray(reserved, dtype=np.float32)], axis=0
-            )
-        for height in np.unique(INTAKE_RELEASE_GRID_LOCAL[:, 2]):
-            layer = INTAKE_RELEASE_GRID_LOCAL[
-                np.isclose(INTAKE_RELEASE_GRID_LOCAL[:, 2], height)
-            ]
-            scored: list[tuple[float, np.ndarray]] = []
-            for candidate in layer:
-                clearance = (
-                    float(np.linalg.norm(occupied - candidate, axis=1).min())
-                    if len(occupied)
-                    else 10.0
-                )
-                if clearance < FUEL_RELEASE_CLEARANCE_M:
-                    continue
-                # Stay near the entering lane when possible, then prefer deeper
-                # (-X) locations so the intake mouth remains clear.
-                score = clearance - 0.35 * abs(float(candidate[1]) - intake_y)
-                score += 0.08 * (0.40 - float(candidate[0]))
-                scored.append((score, candidate))
-            if scored:
-                return max(scored, key=lambda item: item[0])[1].copy()
-        return None
-
-    def _step_feeder(self, fuel_view: Any, dt_s: float) -> None:
-        """Convey up to three stored balls into the rigid pre-shot tunnel."""
-        self.feeder_queue = [i for i in self.feeder_queue if i in self.magazine]
-        robot_position, orientation = self.chassis_pose()
-        rotation = quat_wxyz_to_matrix(orientation)
-        raw, _ = fuel_view.get_world_poses()
-        balls = self._np(raw).astype(np.float32)
-        local = (balls - robot_position) @ rotation
-        available = [
-            i for i in self.magazine
-            if i not in self.intake_transit
-        ]
-        # Assign each open lane to its nearest ball.  Sorting only by X swapped
-        # the four preloaded top-row balls with the bottom row, making all eight
-        # cross through one another and the solid rollers.
-        self.feeder_queue = []
-        for lane in range(len(FEEDER_READY_LOCAL)):
-            if not available:
-                break
-            nearest = min(
-                available,
-                key=lambda index: float(
-                    np.linalg.norm(local[index] - FEEDER_READY_LOCAL[lane])
-                ),
-            )
-            self.feeder_queue.append(nearest)
-            available.remove(nearest)
-        chassis_linear, _ = self.chassis_velocity()
-        ready_count = 0
-        for lane, index in enumerate(self.feeder_queue[: len(FEEDER_READY_LOCAL)]):
-            final_target = FEEDER_READY_LOCAL[lane]
-            point = local[index]
-            final_distance = float(np.linalg.norm(final_target - point))
-            if final_distance <= 0.11:
-                ready_count += 1
-                continue
-            # Route around the rigid hopper rollers and through the low opening
-            # under the rear wall.  A straight line to x=-0.30 intersects every
-            # roller and used to eject balls back toward the intake.
-            if float(point[0]) > -0.02:
-                if (
-                    float(point[2]) < 0.325
-                    or abs(float(point[1] - final_target[1])) > 0.035
-                ):
-                    target = np.array(
-                        [point[0], final_target[1], 0.340], dtype=np.float32
-                    )
-                else:
-                    target = np.array(
-                        [-0.04, final_target[1], 0.340], dtype=np.float32
-                    )
-            elif float(point[0]) > -0.20:
-                if float(point[2]) > 0.300:
-                    target = np.array(
-                        [-0.06, final_target[1], 0.280], dtype=np.float32
-                    )
-                else:
-                    target = np.array(
-                        [-0.23, final_target[1], 0.280], dtype=np.float32
-                    )
-            else:
-                target = final_target
-            delta = target - point
-            distance = float(np.linalg.norm(delta))
-            if distance <= 0.018:
-                continue
-            # Tail boost: with <=9 FUEL left the rollers are unloaded (no
-            # ball-on-ball drag), so restaging runs faster - this keeps the
-            # last balls arriving at the ready slots quickly enough that the
-            # air stream stays as dense as when the hopper was full.
-            convey = FEEDER_CONVEY_SPEED_MPS * (1.6 if len(self.magazine) <= 9 else 1.0)
-            step = min(distance, convey * max(float(dt_s), 1e-3))
-            new_local = point + delta / max(distance, 1e-6) * step
-            new_world = robot_position + rotation @ new_local
-            indices = np.asarray([index], dtype=np.int32)
-            fuel_view.set_world_poses(
-                positions=new_world[None, :].astype(np.float32), indices=indices
-            )
-            fuel_view.set_linear_velocities(
-                chassis_linear[None, :].astype(np.float32), indices=indices
-            )
-        required = min(len(self.magazine), len(FEEDER_READY_LOCAL))
-        self.compact_feeder_ready = bool(
-            len(self.magazine) <= len(FEEDER_READY_LOCAL)
-            and ready_count >= required
+    @property
+    def intake_running(self) -> bool:
+        """An optional pickup command spins the rollers before beam contact."""
+        armed = (self.pickup_prespin and self.storage_target == STORAGE_EXTENDED_POSITION
+                 and not self.state_machine.emergency_stop and not self.state_machine.wants_fire)
+        return self.intake_on and self.intake_deployed and (
+            self._feed or ((armed or bool(self.intake_transit)) and self.intake_retry_phase in ("idle", "retry"))
         )
 
-    def step_intake(
-        self, fuel_view: Any, hub_pending: set[int], dt_s: float = 1.0 / 30.0
-    ) -> int:
-        self.sync_magazine(fuel_view)
-        completed = self._sync_intake_transit(fuel_view, dt_s)
-        self._step_feeder(fuel_view, dt_s)
-        if (
-            not self.intake_on
-            or not self.intake_deployed
-            or len(self.captured_indices | self.pen_reserved) >= HOPPER_PRESSURE_CAPACITY
-        ):
-            return completed
+    def _feed_positions(self) -> tuple[float, float]:
+        """Return gate travel and bed angle. Zero is the stowed, closed state."""
+        if not self._feed:
+            return 0., 0.
+        tip = ((self._wheel_mode == "score" or self.match_ferry) and self.intake_deployed
+               and self.storage_target == STORAGE_EXTENDED_POSITION
+               and 0 < len(self.pen_reserved) <= TILT_REMAINING)
+        return GATE_STROKE, -BED_TILT_RAD if tip else 0.
+
+    @property
+    def _clear_pickup(self) -> bool:
+        ticks = self._pickup_wait_ticks
+        return ticks > 8 and (ticks - 9) % 16 < 4
+
+    @property
+    def _stage_for_fold(self) -> bool:
+        """Roll a retained front ball aft while the mechanism waits for clearance."""
+        return (self.allow_loaded_clear and self.storage_target == STORAGE_LOWERED_POSITION
+                and self.intake_deployed and not self.compact_feeder_ready
+                and not self.intake_transit and not self._clear_pickup
+                and not self._feed and not self.state_machine.wants_fire
+                and not self.state_machine.emergency_stop
+                and 0 < len(self.magazine) <= 2 and self._previous_local is not None
+                and any(self._previous_local[i, 0] > FOLD_CLEAR_X_M for i in self.magazine))
+
+    def _command_rollers(self) -> None:
+        if not self._motor_indices:
+            return
+        from isaacsim.core.utils.types import ArticulationAction
+
+        speeds, pitch = motor_targets(
+            small_transfer=self.large_hopper,
+            intake=self.intake_running,
+            intake_deployed=self.intake_deployed,
+            feed=self._feed,
+            exit_mps=self._wheel_mps,
+            pitch_deg=self._pitch_deg,
+            score_feed=self._wheel_mode == "score" or self.match_ferry,
+            clear_bridge=self._clear_bridge,
+            clear_throat=self._clear_throat,
+            clear_pickup=self._clear_pickup,
+            slide_relief=(self.slide_relief and self.storage_target == STORAGE_EXTENDED_POSITION
+                          and not self.state_machine.wants_fire and not self.state_machine.emergency_stop),
+            stage_for_fold=self._stage_for_fold,
+            load=len(self.pen_reserved),
+            guide_mps=self._guide_mps,
+            bed_override_mps=(self.compressed_shot.floor(len(self.pen_reserved), self._sustained_feed,
+                                                         self._pitch_deg)
+                              if self.compressed_shot is not None and self._wheel_mode == "score"
+                              and self._feed else None),
+        )
+        velocities = np.full(len(self.articulation.dof_names), np.nan, np.float32)
+        positions = np.full_like(velocities, np.nan)
+        for name, speed in speeds.items():
+            velocities[self._motor_indices[name]] = speed
+        positions[self._motor_indices["hood_pitch"]] = pitch
+        gate, tilt = self._feed_positions()
+        positions[self._motor_indices["throat_gate"]] = gate
+        positions[self._motor_indices["bed_tilt"]] = tilt
+        self.articulation.apply_action(
+            ArticulationAction(joint_positions=positions, joint_velocities=velocities)
+        )
+
+    def sync_magazine(self, fuel_view: Any, excluded=()) -> int:
+        """Read actual occupancy and detect outward crossings in chassis space."""
         position, orientation = self.chassis_pose()
-        rotation = quat_wxyz_to_matrix(orientation)
         raw, _ = fuel_view.get_world_poses()
-        balls = self._np(raw).astype(np.float32)
-        local = (balls - position) @ rotation
-        mask = np.all(np.abs(local - INTAKE_CENTER_LOCAL) <= INTAKE_HALF_EXTENTS + 0.076, axis=1)
-        available_lanes = max(0, INTAKE_SIMULTANEOUS_LANES - len(self.intake_transit))
-        if not available_lanes:
-            return completed
-        candidates = []
-        for index in np.flatnonzero(mask):
-            index = int(index)
-            if index in self.pen_reserved or index in hub_pending:
-                continue
-            # Prefer balls already deepest under the horizontal roller row.
-            candidates.append(index)
-        candidates.sort(key=lambda index: float(local[index, 0]))
-        for index in candidates[:available_lanes]:
-            self.pen_reserved.add(index)
-            self.intake_transit[index] = 0
-            self.intake_lane_y[index] = float(
-                np.clip(
-                    local[index, 1],
-                    -INTAKE_LATERAL_RELEASE_LIMIT_M,
-                    INTAKE_LATERAL_RELEASE_LIMIT_M,
-                )
-            )
-        return completed
+        local = (self._np(raw) - position) @ quat_wxyz_to_matrix(orientation)
+        x, y, z = local.T
+        available = np.abs(y) <= .315
+        if excluded:
+            available[list(excluded)] = False
+        roof = self.storage_top - .035
+        front = .46 - CAD_HORIZONTAL_RETRACT_M * (1.0 - self.container_extension)
+        throat = MUZZLE[2]
+        hopper = (x >= -.155) & (x <= front) & (z < roof) & ((x < .32) | (z > .305))
+        tunnel = (x >= -.39) & (x < -.155) & (z <= throat + .055)
+        # A shallow launch can move aft of the drum before crossing the
+        # sensor. Only extend the tube for an already tracked ball.
+        for i in self._muzzle_watch:
+            if -.445 <= x[i] < -.39 and .47 <= z[i] <= throat + .055:
+                tunnel[i] = True
+        inside = available & (z >= .175) & (hopper | tunnel)
+        current = set(map(int, np.flatnonzero(inside)))
+        entered = current - self.captured_indices
+        self.balls_collected += len(entered)
+        if entered:
+            self._intake_stall_s = 0.
+        # Track an in-flight ball until it crosses the open end of the
+        # shooter. Interpolate to reject overflights and lateral spills.
+        previous = self._previous_local
+        if previous is not None and self._muzzle_watch:
+            for i in self._muzzle_watch:
+                before, after = previous[i], local[i]
+                plane = throat + .055
+                if before[2] <= plane < after[2] and i not in excluded:
+                    t = (plane - before[2]) / (after[2] - before[2])
+                    hit = before + t * (after - before)
+                    if -.445 <= hit[0] <= -.17 and abs(hit[1]) <= .315:
+                        self._shot_events.append(i)
+                        self._shot_modes.append(self._watched_mode)
+                        self.shots_fired += 1
+                        current.discard(i)
+        self._previous_local = local
+        # A ball can emerge after the driver changes modes or releases fire.
+        # Attribute it to the command that accelerated it in the throat.
+        if self._wheel_mps > 0.:
+            self._watched_mode = self._wheel_mode
+            self._muzzle_watch = {i for i in current if x[i] < -.155}
+        elif self._coast_ticks:
+            # Ball inertia can carry a previously driven ball across the
+            # sensor after braking. Never arm new balls while stopped.
+            self._muzzle_watch.intersection_update(i for i in current if x[i] < -.155)
+        else:
+            self._muzzle_watch.clear()
+        self.captured_indices = current
+        self.magazine = [i for i in self.magazine if i in current] + sorted(current.difference(self.magazine))
+        self.feeder_queue = [i for i in self.magazine if x[i] < -.155]
+        at_intake = available & ~inside & (x > .305) & (x < .56) & (z > .035) & (z <= .305)
+        self.intake_transit = {
+            int(i): 1 for i in np.flatnonzero(at_intake) if self.intake_deployed
+        }
+        self.pen_reserved = current | set(self.intake_transit)
+        # Clearance interlock follows the swept volume, independent of count.
+        # The folded crest center reaches x=.150, z=.323. Include its
+        # radius and a FUEL radius in the clearance check.
+        self.compact_feeder_ready = not self.intake_transit and not any(
+            x[i] > FOLD_CLEAR_X_M or z[i] > (.30 if x[i] < -.15 else .40) for i in current
+        )
+        return len(entered)
+
+    def step_intake(self, fuel_view: Any, hub_pending: set[int], dt_s: float = 1 / 30) -> int:
+        """Motors run between physics ticks. Extra polls cannot advance a ball."""
+        self._command_rollers()
+        return self.sync_magazine(fuel_view, hub_pending)
 
     def _hub_target(self, alliance: str | None) -> tuple[str, np.ndarray]:
         if self.alliance_lock is not None:
@@ -2272,21 +2111,10 @@ class CompetitionRobotController:
         selected, target = self._hub_target(alliance)
         position, orientation = self.chassis_pose()
         linear, _ = self.chassis_velocity()
-        # Land at the funnel centre, not the deep sensor point: the raw FRC
-        # target sits ~0.17 m outboard of the funnel middle, which read as a
-        # stream biased to the back rim (落点靠后).  Shorten along the line
-        # of fire so entry centres from either approach side.
-        to_target = target[:2] - position[:2]
-        horizontal = float(np.linalg.norm(to_target))
-        if horizontal > 1e-6:
-            target = target.copy()
-            target[:2] -= to_target / horizontal * min(
-                HUB_AIM_SHORT_BIAS_M, 0.4 * horizontal
-            )
-        setpoint = self.control.solve_shot(
-            position[:2], linear[:2], target[:2], compensate_motion=True
+        setpoint = self.control.solve_contact_shot(
+            position[:2], linear[:2], target[:2],
+            sustained=self._sustained_feed and self._score_hub == selected,
         )
-        yaw_error = wrap_angle(setpoint.chassis_yaw_rad - self.chassis_yaw())
         # The alliance board on the neutral-zone line physically blocks a hub shot
         # taken from the neutral/opponent side: the robot must be PAST the board, in
         # its OWN court, to score. The parabolic solver would otherwise lob the ball
@@ -2298,12 +2126,42 @@ class CompetitionRobotController:
         # On-ramp guard: reject shots taken while the chassis is tilted climbing a bump ramp.
         # orientation is Isaac WXYZ; the body up-axis' world-z component is 1 - 2*(x^2 + y^2),
         # so tilt from vertical = acos(that).  ~0 deg on flat floor, ~15 deg on a bump ramp.
-        qw, qx, qy, qz = (float(v) for v in orientation)
+        _, qx, qy, _ = (float(v) for v in orientation)
         up_cos = max(-1.0, min(1.0, 1.0 - 2.0 * (qx * qx + qy * qy)))
         tilt_deg = math.degrees(math.acos(up_cos))
         on_flat = tilt_deg <= FIRE_MAX_TILT_DEG
+        yaw = self.chassis_yaw()
+        if on_flat and tilt_deg > 0.5:
+            # Express the desired launch ray in the tilted chassis frame.
+            # Small contact oscillations on level carpet need no correction.
+            pitch, bearing = math.radians(setpoint.pitch_deg), setpoint.shot_yaw_rad
+            ray = (
+                math.cos(pitch) * math.cos(bearing),
+                math.cos(pitch) * math.sin(bearing),
+                math.sin(pitch),
+            )
+            x, y, z = quat_wxyz_to_matrix(orientation).T @ ray
+            chassis = wrap_angle(yaw + math.atan2(y, x) - self.control.mount_yaw_rad)
+            setpoint = replace(
+                setpoint,
+                chassis_yaw_rad=chassis,
+                pitch_deg=min(HOOD_ZERO_DEG, math.degrees(math.atan2(z, math.hypot(x, y)))),
+            )
+        yaw_error = wrap_angle(setpoint.chassis_yaw_rad - yaw)
+        nominal_exit = setpoint.exit_speed_mps
+        if self.compressed_shot is not None:
+            setpoint = self.compressed_shot.target(
+                setpoint, len(self.pen_reserved), self._sustained_feed and self._score_hub == selected,
+                initial_load=self._score_start_load if self._score_hub == selected else None)
+        elif self.score_roller_scale != 1.:
+            # Calibration of the actual wheel request only. Keep the same
+            # ballistic bearing, measured spin-up gate and feeder drive.
+            setpoint = replace(setpoint,
+                exit_speed_mps=setpoint.exit_speed_mps * self.score_roller_scale,
+                motor_target_rps=setpoint.motor_target_rps * self.score_roller_scale)
+        deployed = self.container_extension >= .99
         valid = (
-            not setpoint.clamped
+            deployed and not setpoint.clamped
             and 1.4 <= setpoint.distance_m <= 5.7
             and in_own_court
             and on_flat
@@ -2314,6 +2172,7 @@ class CompetitionRobotController:
             "speed_mps": setpoint.exit_speed_mps,
             "pitch_deg": setpoint.pitch_deg,
             "motor_target_rps": setpoint.motor_target_rps,
+            "guide_mps": setpoint.guide_mps,
             "desired_yaw_rad": setpoint.chassis_yaw_rad,
             "shot_yaw_rad": setpoint.shot_yaw_rad,
             "flight_time_s": setpoint.flight_time_s,
@@ -2322,6 +2181,7 @@ class CompetitionRobotController:
             "valid": valid,
             "blocked_reason": (
                 "" if valid
+                else "deploy shooter before firing" if not deployed
                 else "on a ramp / chassis tilted - not a legal firing platform"
                 if not on_flat
                 else "at the neutral-zone edge - drive deeper into own court to fire"
@@ -2332,6 +2192,8 @@ class CompetitionRobotController:
             "tilt_deg": tilt_deg,
             "setpoint": setpoint,
         }
+        if self.sender_commands is not None:
+            result["exit_change_mps"] = float(setpoint.exit_speed_mps - nominal_exit)
         self.last_aim_solution = result
         return result
 
@@ -2350,7 +2212,7 @@ class CompetitionRobotController:
         requested = self.alliance_lock if self.alliance_lock is not None else alliance
         selected = requested if requested in HUB_TARGETS else "blue"
         own_sign = 1.0 if selected == "red" else -1.0
-        position, _ = self.chassis_pose()
+        position, orientation = self.chassis_pose()
         x0, y0 = float(position[0]), float(position[1])
         theta = math.radians(FERRY_PITCH_DEG)
         drop = FERRY_LANDING_Z_M - FERRY_MUZZLE_Z_M
@@ -2374,6 +2236,12 @@ class CompetitionRobotController:
 
         if y0 * own_sign > NEUTRAL_ZONE_HALF_Y_M:
             return refuse("in own court - ferry from neutral/opponent side")
+        if self.match_ferry:
+            if self.container_extension < .99:
+                return refuse("deploy shooter before ferrying")
+            _, qx, qy, _ = map(float, orientation)
+            if 1. - 2. * (qx*qx + qy*qy) < math.cos(math.radians(FIRE_MAX_TILT_DEG)):
+                return refuse("chassis tilted - move to level carpet")
 
         def speed_for_range(horizontal_range: float) -> float:
             denominator = 2.0 * math.cos(theta) ** 2 * (
@@ -2384,7 +2252,10 @@ class CompetitionRobotController:
             )
 
         def max_range() -> float:
-            v2 = FERRY_MAX_EXIT_SPEED_MPS ** 2
+            limit = FERRY_MAX_EXIT_SPEED_MPS
+            if self.match_ferry:
+                limit = min(limit, MAX_SURFACE_MPS / SURFACE_SPEED_RATIO)
+            v2 = limit ** 2
             sin2t = math.sin(2.0 * theta)
             disc = (v2 * sin2t) ** 2 - 8.0 * 9.81 * v2 * math.cos(theta) ** 2 * drop
             return (v2 * sin2t + math.sqrt(max(0.0, disc))) / (2.0 * 9.81)
@@ -2418,26 +2289,42 @@ class CompetitionRobotController:
                         return True
             return False
 
-        candidates = [float(np.clip(x0, -FERRY_TARGET_X_LIMIT_M, FERRY_TARGET_X_LIMIT_M))]
-        for lane in (FERRY_SIDE_LANE_X_M, -FERRY_SIDE_LANE_X_M):
-            if all(abs(lane - existing) > 0.2 for existing in candidates):
-                candidates.append(lane)
-        candidates.sort(key=lambda c: abs(c - x0))
+        if self.match_ferry:
+            lane = self.ferry_lane_x_m or MATCH_FERRY_LANE_X_M
+            target_y = self.ferry_target_y_m or MATCH_FERRY_TARGET_Y_M
+            # At midfield select the nearer bearing, avoiding left/right
+            # oscillation as the chassis rocks across x=0 during alignment.
+            side = x0 if abs(x0) > .20 else math.cos(self.chassis_yaw() + self.control.mount_yaw_rad)
+            candidates = [math.copysign(lane, side)]
+        else:
+            target_y = FERRY_TARGET_Y_M
+            candidates = [float(np.clip(x0, -FERRY_TARGET_X_LIMIT_M, FERRY_TARGET_X_LIMIT_M))]
+            for lane in (FERRY_SIDE_LANE_X_M, -FERRY_SIDE_LANE_X_M):
+                if all(abs(lane - existing) > 0.2 for existing in candidates):
+                    candidates.append(lane)
+            candidates.sort(key=lambda c: abs(c - x0))
         reach = max_range()
         last_reason = "no clear ferry lane"
         for lane_x in candidates:
-            tx, ty = lane_x, own_sign * FERRY_TARGET_Y_M
+            tx, ty = lane_x, own_sign * target_y
             rng_m = math.hypot(tx - x0, ty - y0)
             if rng_m < FERRY_MIN_RANGE_M:
                 last_reason = "too close to own zone - just drive in"
                 continue
             if rng_m > reach:
+                if self.match_ferry:
+                    return refuse("landing lane outside flywheel range")
                 scale = reach / rng_m
                 tx = x0 + (tx - x0) * scale
                 ty = y0 + (ty - y0) * scale
                 rng_m = reach
-            v = max(FERRY_MIN_EXIT_SPEED_MPS, speed_for_range(rng_m))
-            if blocked_by_hub(tx, ty, rng_m, v):
+            expected = speed_for_range(rng_m)
+            if self.match_ferry:
+                v = max(FERRY_MIN_EXIT_SPEED_MPS,
+                        speed_for_range(rng_m - abs(MUZZLE[0])) / MATCH_FERRY_TRANSFER)
+            else:
+                v = max(FERRY_MIN_EXIT_SPEED_MPS, expected)
+            if blocked_by_hub(tx, ty, rng_m, min(expected, v) if self.match_ferry else v):
                 last_reason = "HUB blocks the return lob - move to a side lane"
                 continue
             shot_yaw = math.atan2(ty - y0, tx - x0)
@@ -2447,7 +2334,7 @@ class CompetitionRobotController:
                 distance_m=rng_m,
                 exit_speed_mps=v,
                 pitch_deg=FERRY_PITCH_DEG,
-                motor_target_rps=float(
+                motor_target_rps=surface_speed(v) / (math.tau * DRUM_RADIUS) if self.match_ferry else float(
                     np.interp(
                         v, self.control.motor_speed_axis, self.control.motor_target_rps
                     )
@@ -2456,6 +2343,7 @@ class CompetitionRobotController:
                 shot_yaw_rad=shot_yaw,
                 flight_time_s=rng_m / max(1e-6, v * math.cos(theta)),
                 clamped=False,
+                guide_mps=GUIDE_STREAM_MPS if self.match_ferry else GUIDE_BASE_MPS,
             )
             result = {
                 "alliance": selected,
@@ -2478,136 +2366,140 @@ class CompetitionRobotController:
             return result
         return refuse(last_reason)
 
-    def _release(self, fuel_view: Any, index: int, position: np.ndarray, velocity: np.ndarray) -> None:
-        indices = np.asarray([index], dtype=np.int32)
-        fuel_view.set_world_poses(positions=position[None, :].astype(np.float32), indices=indices)
-        fuel_view.set_linear_velocities(velocity[None, :].astype(np.float32), indices=indices)
-        fuel_view.set_angular_velocities(np.zeros((1, 3), dtype=np.float32), indices=indices)
+    @property
+    def _sustained_feed(self) -> bool:
+        ticks = self._ticks_from_first_exit
+        return ticks is not None and ticks >= SUSTAINED_AFTER_TICKS
 
-    def fire_setpoint(self, fuel_view: Any, solution: dict[str, Any], now_s: float) -> int | None:
-        self.last_fired_indices = []
-        if not self.magazine or now_s - self.last_shot_time < self._next_shot_gap_s:
+    def _update_score_stream(self, hub: str | None) -> None:
+        # Count control ticks, never sensor polls or queries for an aim solution.
+        # The first exit starts the transition for the rest of this trigger hold.
+        if hub is None or hub != self._score_hub:
+            # Keep the chosen curve through the last rows of this trigger hold.
+            self._score_start_load = len(self.pen_reserved) if hub is not None else None
+            self._ticks_from_first_exit = None
+            self._locked_hub = None
+        elif self._ticks_from_first_exit is not None:
+            self._ticks_from_first_exit = min(
+                self._ticks_from_first_exit + 1, SUSTAINED_AFTER_TICKS
+            )
+        elif "score" in self._shot_modes:
+            self._ticks_from_first_exit = 0
+        self._score_hub = hub
+
+    def _stop_launcher(self, pitch_deg: float = 90.) -> None:
+        if self._wheel_mps > 0.:
+            self._coast_ticks = round(FEED_TO_RELEASE_S / DRIVER_CONTROL_DT_S)
+        elif self._coast_ticks:
+            self._coast_ticks -= 1
+        self._guide_mps = GUIDE_BASE_MPS
+        self._feed, self._wheel_mps, self._pitch_deg = False, 0., pitch_deg
+        self._feed_ticks = 0
+        self._clear_bridge = False
+        self._throat_id = None
+        self._throat_ticks = 0
+        self._clear_throat = False
+        self._command_rollers()
+
+    @property
+    def flywheel_command_rps(self) -> float:
+        """Drum target magnitude. Measured axle speed still gates the feed."""
+        return surface_speed(self._wheel_mps) / (math.tau * DRUM_RADIUS)
+
+    def measured_flywheel_rps(self) -> float | None:
+        """Read drum speed for the local dashboard or logger on demand."""
+        if not self._motor_indices:
             return None
-        position, orientation = self.chassis_pose()
-        rotation = quat_wxyz_to_matrix(orientation)
-        setpoint = solution["setpoint"]
-        linear, _ = self.chassis_velocity()
-        velocity = self.control.launch_velocity_world(setpoint, linear[:2])
-        direction = velocity / max(1e-6, float(np.linalg.norm(velocity)))
-        # Spawn just beyond the physical rear gate (roughly one FUEL radius
-        # past the CAD muzzle).  At steep close-range pitches the old 90 mm
-        # offset left the sphere's trailing edge touching the gate.
-        muzzle_center = position + rotation @ MUZZLE_LOCAL + direction * 0.14
-        lateral = rotation @ np.array([0.0, 1.0, 0.0], dtype=np.float32)
-        raw, _ = fuel_view.get_world_poses()
-        balls = self._np(raw).astype(np.float32)
-        local = (balls[self.magazine] - position) @ rotation
-        queued_ready = [
-            index for lane, index in enumerate(self.feeder_queue)
-            if index in self.magazine
-            and float(np.linalg.norm(local[self.magazine.index(index)] - FEEDER_READY_LOCAL[lane])) < 0.11
-        ]
-        feeder_ready = (
-            queued_ready
-            if self.feeder_queue
-            else [
-                index for index, p in zip(self.magazine, local)
-                if float(p[0]) <= FEEDER_MAX_X_LOCAL
-            ]
+        actual = self._np(self.articulation.get_joint_velocities())
+        return -float(actual[self._motor_indices["roller_launch_rear"]]) / math.tau
+
+    def _launcher_ready(self) -> bool:
+        if not self._motor_indices:
+            return True  # controller-only tests with no articulation
+        target, hood = motor_targets(
+            intake=False, feed=True, exit_mps=self._wheel_mps, pitch_deg=self._pitch_deg
         )
-        max_count = min(int(self.barrels), len(self.magazine))
-        if self._volley_target_count is None:
-            counts = list(range(1, max_count + 1))
-            self._volley_target_count = int(
-                self._shooter_rng.choices(
-                    counts,
-                    weights=SHOOTER_VOLLEY_WEIGHTS[:max_count],
-                    k=1,
-                )[0]
-            )
-        desired_count = min(self._volley_target_count, max_count)
-        if len(feeder_ready) < desired_count:
-            if self._batch_wait_started is None:
-                self._batch_wait_started = now_s
-                return None
-            if now_s - self._batch_wait_started < SHOOTER_BATCH_WAIT_S:
-                return None
-        self._batch_wait_started = None
-        self._volley_target_count = None
-        if feeder_ready:
-            chosen = feeder_ready[: min(desired_count, len(feeder_ready))]
-        else:
-            # The large roller catches the closest single ball first; later
-            # contacts can naturally form 2- or 3-ball groups.
-            chosen = [self.magazine[int(np.argmin(local[:, 0]))]]
-        count = len(chosen)
-        # Full-width drum release (see SHOOTER_ROW_HALF_WIDTH_M block).
-        # Lateral spots: slack construction (sorted uniform cuts + mandatory
-        # gaps) so every draw succeeds and the whole row stays reachable.
-        # Longitudinal: lat-neighbours get a flight-path step (direction
-        # randomly flipped) - together a guaranteed >0.152 m centre distance.
-        rng = self._shooter_rng
-        speed = float(np.linalg.norm(velocity))
-        up = np.array([0.0, 0.0, 1.0], dtype=np.float32)
-        # stagger axis orthogonal to the row, so the lat/lon pair distance is
-        # the true 3D spawn distance whatever the aim direction
-        lon_axis = direction - float(direction @ lateral) * lateral
-        lon_axis = lon_axis / max(1e-6, float(np.linalg.norm(lon_axis)))
-        slack = max(
-            0.0,
-            2.0 * SHOOTER_ROW_HALF_WIDTH_M - (count - 1) * SHOOTER_LAT_GAP_M,
+        actual = self._np(self.articulation.get_joint_velocities())
+        # Use the local 8011 initial tolerance (0.7 revolutions/s). Once
+        # feeding, tolerate normal contact transients but pause on a stall.
+        for roller in ROLLERS:
+            if roller.group != "launch":
+                continue
+            speed = target[roller.joint]
+            tolerance = .18 * abs(speed) if self._feed else .7 * math.tau
+            if not abs(float(actual[self._motor_indices[roller.joint]]) - speed) < tolerance:
+                return False
+        measured = self._np(self.articulation.get_joint_positions())
+        error = float(measured[self._motor_indices["hood_pitch"]]) - hood
+        return abs(error) < math.radians(3. if self._feed else 1.)
+
+    def fire_setpoint(self, fuel_view: Any, solution: dict[str, Any], now_s: float,
+                      *, enable_feed: bool = True) -> None:
+        """Apply an authorized wheel command and check actual speeds before feeding."""
+        if self.container_extension < .99 or self.state_machine.emergency_stop:
+            # A pitched upper roller can rise through the trench roof.
+            self._stop_launcher()
+            return
+        sp = solution["setpoint"]
+        self._wheel_mps = float(sp.exit_speed_mps)
+        self._guide_mps = sp.guide_mps
+        self._wheel_mode = solution.get("mode", "score")
+        # The occupancy poll precedes motor commands. Arm any already
+        # chambered balls now, before the first 1/30 s of acceleration.
+        if self._wheel_mps > 0.0 and not self._muzzle_watch:
+            self._watched_mode = self._wheel_mode
+            self._muzzle_watch.update(self.feeder_queue)
+        self._pitch_deg = float(sp.pitch_deg)
+        self._feed = bool(enable_feed and solution["valid"] and self._launcher_ready())
+        if self.match_ferry:
+            # A FUEL already in the nip may clear the sensor after a release
+            # changes the standby wheel command back to HUB aim.
+            if self._feed and self._wheel_mode == "ferry":
+                self._ferry_release_until = now_s + FEED_TO_RELEASE_S
+                # The 10 Hz driver may see HUB standby by the time the
+                # last muzzle event arrives. Latch only the commanded lane.
+                self.last_ferry_feed_xy = solution.get("target_xy")
+            if now_s <= self._ferry_release_until and self._muzzle_watch:
+                self._watched_mode = "ferry"
+        if self.last_fired_indices or not self._feed:
+            self._feed_ticks = 0
+        if self._feed:
+            self._feed_ticks += 1
+        # Count consecutive 30 Hz feeding ticks without a muzzle exit.
+        # Reverse only the upstream rollers for four ticks every half second.
+        self._clear_bridge = (
+            (self._wheel_mode == "score" or self.match_ferry) and self._feed_ticks > 8
+            and (self._feed_ticks - 9) % 16 < 4
         )
-        cuts = sorted(rng.uniform(0.0, slack) for _ in range(count))
-        lats = [
-            -SHOOTER_ROW_HALF_WIDTH_M + cut + k * SHOOTER_LAT_GAP_M
-            for k, cut in enumerate(cuts)
-        ]
-        ladder = list(range(count))
-        if rng.random() < 0.5:
-            ladder.reverse()
-        placements = [
-            (lat, step * SHOOTER_LON_STEP_M + rng.uniform(0.0, SHOOTER_LON_RAND_M))
-            for lat, step in zip(lats, ladder)
-        ]
-        rng.shuffle(placements)
-        for index, (lat, lon) in zip(chosen, placements):
-            self.magazine.remove(index)
-            self.pen_reserved.discard(index)
-            self.captured_indices.discard(index)
-            if index in self.feeder_queue:
-                self.feeder_queue.remove(index)
-            # per-ball drum error: tiny independent yaw/pitch/speed deviation,
-            # plus a convergence term that steers out half the lateral spawn
-            # offset over the flight so edge-of-row FUEL still enters the hub
-            yaw = math.tan(math.radians(
-                rng.uniform(-SHOOTER_YAW_JITTER_DEG, SHOOTER_YAW_JITTER_DEG)))
-            yaw -= (
-                SHOOTER_CONVERGE_FRAC * float(lat)
-                * math.cos(math.radians(setpoint.pitch_deg))
-                / max(1.0, float(setpoint.distance_m))
-            )
-            pitch = math.tan(math.radians(
-                rng.uniform(-SHOOTER_PITCH_JITTER_DEG, SHOOTER_PITCH_JITTER_DEG)))
-            ball_direction = direction + lateral * yaw + up * pitch
-            ball_direction = ball_direction / max(1e-6, float(np.linalg.norm(ball_direction)))
-            ball_speed = speed * (
-                1.0 + rng.uniform(-SHOOTER_SPEED_JITTER_FRAC, SHOOTER_SPEED_JITTER_FRAC)
-            )
-            self._release(
-                fuel_view,
-                index,
-                muzzle_center + lateral * float(lat) + lon_axis * float(lon),
-                ball_direction * ball_speed,
-            )
-            self._muzzle_watch.add(index)
-            self.last_fired_indices.append(index)
-        self.last_shot_time = now_s
-        self._next_shot_gap_s = (
-            count * SHOOTER_BALL_PERIOD_S * rng.uniform(*SHOOTER_CADENCE_JITTER)
-        )
-        self.shots_fired += count
-        self.volleys_fired += 1
-        return self.last_fired_indices[0] if self.last_fired_indices else None
+        # Main 92 and ferry 58. After 0.8 s of uninterrupted authorized
+        # scoring feed with one unchanged throat occupant, back the guides
+        # and kicker off for 100 ms, once per stall. Tick only here, never
+        # during sensor polls. A lost permit cancels the pulse immediately.
+        retry = (self.throat_retry_enabled and self._feed and self._wheel_mode == "score"
+                 and not self.last_fired_indices and len(self.pen_reserved) == 1
+                 and len(self.feeder_queue) == 1)
+        occupant = self.feeder_queue[0] if retry else None
+        if occupant is None or occupant != self._throat_id:
+            self._throat_ticks = 0
+        self._throat_id = occupant
+        if retry:
+            self._throat_ticks += 1
+        self._clear_throat = 25 <= self._throat_ticks <= 27
+        if self._throat_ticks == 25:
+            self.throat_pulses += 1
+        self._clear_bridge |= self._clear_throat
+        self._command_rollers()
+        # Count forward scoring commands after the readiness gate. These
+        # are motor requests, not measured velocities or shot outcomes.
+        row = self.sender_commands
+        if (row is not None and self._feed and self._wheel_mode == "score"
+                and not self._clear_bridge and self.compressed_shot is not None):
+            delta = solution.get("exit_change_mps", 0.)
+            row["score_ticks"] += 1
+            row["speed_adjusted_ticks"] += int(abs(delta) > 1e-6)
+            row["deck_override_ticks"] += int(self.compressed_shot.applies(self._pitch_deg))
+            row["min_exit_change_mps"] = min(row["min_exit_change_mps"], delta)
+            row["max_guide_mps"] = max(row["max_guide_mps"], float(self._guide_mps))
 
     def update(
         self,
@@ -2619,18 +2511,20 @@ class CompetitionRobotController:
         fire_mode: str = "score",
     ) -> dict[str, Any]:
         ferry_mode = fire_mode == "ferry"
+        wants_score = not ferry_mode and self.state_machine.wants_fire and bool(self.magazine)
+        self._update_score_stream(self._hub_target(alliance)[0] if wants_score else None)
         if ferry_mode:
             solution = self.solve_ferry(alliance)
         else:
             solution = self.solve_auto_aim(alliance)
         # Ferry lands in a broad zone and can safely use a much quicker gate.
-        # HUB shots retain tight yaw accuracy while allowing the translational
-        # speed already compensated by RealTimeAimDrive.
+        # HUB shots require the chassis to settle before the feeder starts.
         self.state_machine.yaw_tolerance_deg = (
             FERRY_AIM_TOLERANCE_DEG if ferry_mode else AUTO_ALIGN_TOLERANCE_DEG
         )
         self.state_machine.max_speed_mps = (
-            FERRY_FIRE_MAX_SPEED_MPS if ferry_mode else SCORE_FIRE_MAX_SPEED_MPS
+            MATCH_FERRY_MAX_SPEED_MPS if ferry_mode and self.match_ferry
+            else FERRY_FIRE_MAX_SPEED_MPS if ferry_mode else SCORE_FIRE_MAX_SPEED_MPS
         )
         self.state_machine.max_yaw_rate_dps = (
             FERRY_FIRE_MAX_YAW_RATE_DPS if ferry_mode else FIRE_MAX_YAW_RATE_DPS
@@ -2640,6 +2534,8 @@ class CompetitionRobotController:
         # simply earns no points (the router gates scoring).  The hub state
         # therefore never blocks the shooter FSM; ``hub_active`` is kept for
         # signature compatibility.
+        if self.container_extension < .99:
+            solution.update(valid=False, blocked_reason="deploy shooter before firing")
         inputs = ShooterInputs(
             magazine_count=len(self.magazine),
             hub_active=True,
@@ -2650,8 +2546,41 @@ class CompetitionRobotController:
             muzzle_clear=(now_s - self.last_shot_time) >= SHOOTER_COOLDOWN_S,
             blocked_reason=str(solution["blocked_reason"]),
         )
-        status = self.state_machine.tick(inputs, now_s)
+        # Keep a single request latched through spin-up. A physical exit,
+        # a blocked shot, cancellation or a one-second timeout ends the request.
+        timed_out = self._single_started_s is not None and now_s - self._single_started_s > 1.
+        if (self._shot_events or self.state_machine.emergency_stop or not self.magazine
+                or not solution["valid"] or timed_out):
+            self.state_machine.finish_single()
+        initial_mode = self.state_machine.request_mode()
+        if initial_mode != "SINGLE":
+            self._single_started_s = None
+        # Reserve enough of the release angle for another 100 ms of yaw
+        # motion in the worst direction. Only the feeder waits for alignment.
+        # A rolling ball may finish through the nip for one transit time.
+        settled = (
+            inputs.shot_valid and inputs.magazine_count > 0
+            and self.state_machine.wants_fire and not ferry_mode
+            and inputs.chassis_speed_mps <= SCORE_FIRE_MAX_SPEED_MPS
+            and inputs.yaw_rate_dps <= FIRE_MAX_YAW_RATE_DPS
+            and abs(inputs.yaw_error_deg) <= AUTO_ALIGN_TOLERANCE_DEG
+            and abs(inputs.yaw_error_deg) + FEED_TO_RELEASE_S * inputs.yaw_rate_dps
+            <= SCORE_RELEASE_TOLERANCE_DEG
+        )
+        aim_locked = settled and self._locked_hub == solution["alliance"]
+        self._locked_hub = solution["alliance"] if settled else None
+        if not ferry_mode and not aim_locked:
+            inputs.muzzle_clear = False
+        status = self.state_machine.tick(inputs, now_s, wait_for_exit=True)
+        status["aim_locked"] = aim_locked
+        if initial_mode == "SINGLE" and status["should_feed"] and self._single_started_s is None:
+            self._single_started_s = now_s
         if allow_drive:
+            if status["state"] != ShooterState.IDLE.value:
+                # The aim controller now owns the drive. Do not reapply a
+                # stale manual velocity when the trigger is released.
+                self._driver_field_velocity.fill(0.)
+                self._driver_omega = 0.
             if status["state"] in (ShooterState.ACQUIRE_TARGET.value, ShooterState.TURNING.value):
                 error = math.radians(inputs.yaw_error_deg)
                 kp = FERRY_AIM_KP if ferry_mode else SCORE_AIM_KP
@@ -2660,7 +2589,8 @@ class CompetitionRobotController:
                     if ferry_mode
                     else SCORE_AIM_MAX_OMEGA_RAD_S
                 )
-                omega = kp * error - AIM_YAW_DAMPING * yaw_rate
+                damping = FERRY_YAW_DAMPING if ferry_mode else SCORE_YAW_DAMPING
+                omega = kp * error - damping * yaw_rate
                 self.drive_swerve(
                     0.0, 0.0, float(np.clip(omega, -omega_limit, omega_limit))
                 )
@@ -2670,10 +2600,52 @@ class CompetitionRobotController:
                 # Releasing WASD must decelerate to zero; previously the last
                 # wheel velocity command remained latched indefinitely.
                 self.drive(0.0, 0.0, 0.0)
-        fired = None
-        if status["should_feed"]:
-            fired = self.fire_setpoint(fuel_view, solution, now_s)
-        status["fired_index"] = fired
+        self.last_fired_indices, self._shot_events = self._shot_events, []
+        status["fired_modes"], self._shot_modes = self._shot_modes, []
+        if self.last_fired_indices:
+            self.last_shot_time = now_s
+            self.volleys_fired += 1
+        requested = initial_mode in ("HOLD", "CONTINUOUS", "SINGLE")
+        # A final ball can bridge the intake before it reaches the magazine.
+        # The empty-magazine interlock disables the usual deck reversal, so
+        # pulse the inner pickup alone while the intake beam stays blocked.
+        # A wing awaiting a safe fold can ask for the same inner-roller
+        # pulse without issuing a fire request. This cannot enable the bed.
+        clearing = self.pickup_clear_request and not self._feed and not self.state_machine.wants_fire
+        clear_with_cargo = clearing and self.allow_loaded_clear and len(self.magazine) <= 2
+        waiting = ((requested or clearing) and not ferry_mode and (not self.magazine or clear_with_cargo) and self.intake_transit
+                   and self.intake_running and not self.state_machine.emergency_stop)
+        self._pickup_wait_ticks = self._pickup_wait_ticks + 1 if waiting else 0
+        if not requested or status["state"] == "BLOCKED":
+            self._update_score_stream(None)
+        # Keep the drum and hood rollers at the range-dependent speed. The
+        # feeder and kicker brake on release or loss of lock. A separate
+        # fold request can run the deck to clear the front of the hopper.
+        # A refused ferry has no setpoint. Retain the normal HUB standby
+        # command without borrowing its permission to feed.
+        if self.state_machine.emergency_stop or self.container_extension < .99:
+            self._stop_launcher()
+        else:
+            standby = solution
+            if solution["setpoint"] is None:
+                standby = self.solve_auto_aim(alliance)
+                self.last_aim_solution = solution
+            self.fire_setpoint(
+                fuel_view, standby, now_s,
+                enable_feed=bool(requested and inputs.shot_valid
+                                 and status["should_feed"] and (ferry_mode or aim_locked)),
+            )
+        status["flywheel_command_rps"] = self.flywheel_command_rps
+        status["sustained_feed"] = self._sustained_feed
+        status["feeding"] = self._feed
+        status["clearing_bridge"] = self._clear_bridge
+        status["clearing_throat"] = self._clear_throat
+        status["clearing_pickup"] = self._clear_pickup
+        status["staging_for_fold"] = self._stage_for_fold
+        gate, tilt = self._feed_positions()
+        status["gate_target_m"] = gate
+        status["bed_target_deg"] = math.degrees(tilt)
+        status["fired_index"] = self.last_fired_indices[0] if self.last_fired_indices else None
         status["fired_indices"] = self.last_fired_indices[:]
         status["solution"] = solution
         return status
@@ -2684,6 +2656,8 @@ class CompetitionRobotController:
             "alliance_lock": self.alliance_lock,
             "magazine": len(self.magazine),
             "intake_transit": len(self.intake_transit),
+            "intake_running": self.intake_running,
+            "intake_retry_phase": self.intake_retry_phase,
             "feeder_staged": len(self.feeder_queue),
             "retention_corrections": self.retention_corrections,
             "storage_position": self.storage_position,
@@ -2696,5 +2670,6 @@ class CompetitionRobotController:
             "shots_fired": self.shots_fired,
             "volleys_fired": self.volleys_fired,
             "shooter_state": self.state_machine.state.value,
+            "flywheel_command_rps": self.flywheel_command_rps,
             "auto_aim": {k: v for k, v in self.last_aim_solution.items() if k != "setpoint"},
         }

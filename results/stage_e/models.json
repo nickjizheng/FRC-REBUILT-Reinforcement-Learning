@@ -1,0 +1,58 @@
+{
+  "file": "stage-e-models.npz",
+  "sha256": "37ac2e59da22f7f06e7c28185ce8535b5eea370527df7988c321191346caae2d",
+  "models": {
+    "harvestfast": {
+      "source_checkpoint_sha256": "f0e8315dcb9135c8dda9b6770ba8acf44d4b50195a7c9f50cd3af503dbc04a8a",
+      "tensors": 17,
+      "state_elements": 23434
+    },
+    "solo": {
+      "source_checkpoint_sha256": "e4fe8be6bedfcb2db8980bc6a4f6d378142ac0aced69645533b11dfcc9d68fb1",
+      "tensors": 85,
+      "state_elements": 15169
+    },
+    "collector": {
+      "source_checkpoint_sha256": "976e67013c5d734f094b8bef8cd90798e02fd6e9f6b283f3be9a2389599f5520",
+      "tensors": 77,
+      "state_elements": 8641136
+    },
+    "navigator": {
+      "source_checkpoint_sha256": "215835ff2184441dd9920b9da7188adbde09a570ff05a204752b573549a7e1ee",
+      "tensors": 9,
+      "state_elements": 5511
+    }
+  },
+  "source_contract": {
+    "policy": "spatial_ppo_v1",
+    "physics": "rebuilt-2026-roller-v6",
+    "rig": "roller_clearance_v1",
+    "sensors": "surround_rgbd_v1",
+    "template": "b809a84976c8716920c062e0aa63379aaa47b04ab017186bdd5566c043ac0204"
+  },
+  "steps": 26400,
+  "return_update": 6,
+  "turn_recovery": true,
+  "sweep_exit": true,
+  "team_width": 63,
+  "contact_contract": {
+    "version": 1,
+    "template": "v15",
+    "sha256": "1d9673dfbc1b7e0198a5417c2fd352405c3a350bdfb4fa854556e92807794879",
+    "overlay": "fuel_foam_roller_contact_v1",
+    "foam_n_per_m": 10000.0,
+    "foam_damping": 140.0,
+    "core_radius_m": 0.04,
+    "roller_groups": [
+      "intake",
+      "transfer",
+      "bed",
+      "feed",
+      "launch"
+    ],
+    "roller_n_per_m": 70000.0,
+    "roller_damping": 140.0
+  },
+  "training_reference_index": 228,
+  "evaluation_index": 229
+}

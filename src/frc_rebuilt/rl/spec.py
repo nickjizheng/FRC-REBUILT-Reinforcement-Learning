@@ -10,6 +10,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from frc_rebuilt.rollers import PHYSICS_HZ
+
 
 ACTION_NAMES = (
     "forward",
@@ -26,9 +28,9 @@ ACTION_NAMES = (
 class CompetitionRLSpec:
     """Versioned contract for the first privileged-state PPO teacher."""
 
-    version: str = "0.1"
-    physics_hz: int = 60
-    controller_hz: int = 60
+    version: str = "0.2"
+    physics_hz: int = PHYSICS_HZ
+    controller_hz: int = 30
     policy_hz: int = 10
     match_duration_s: int = 160
     action_dim: int = len(ACTION_NAMES)
@@ -42,14 +44,19 @@ class CompetitionRLSpec:
         return self.physics_hz // self.policy_hz
 
     @property
+    def frames_per_action(self) -> int:
+        """Kit frames per action, each containing four PhysX substeps."""
+        return 60 // self.policy_hz
+
+    @property
     def episode_policy_steps(self) -> int:
         return self.match_duration_s * self.policy_hz
 
     def validate(self) -> None:
-        if self.physics_hz % self.policy_hz:
-            raise ValueError("policy_hz must divide physics_hz exactly")
-        if self.controller_hz != self.physics_hz:
-            raise ValueError("the accepted robot controller currently runs every physics step")
+        if self.physics_hz != PHYSICS_HZ or self.controller_hz != 30:
+            raise ValueError("The roller rig uses 240 Hz physics and 30 Hz control")
+        if self.policy_hz <= 0 or self.controller_hz % self.policy_hz:
+            raise ValueError("policy_hz must divide controller_hz exactly")
         if self.action_dim != len(ACTION_NAMES):
             raise ValueError("action_dim does not match the stable action contract")
         if self.alliance != "blue":

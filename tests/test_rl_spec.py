@@ -7,7 +7,9 @@ from frc_rebuilt.rl import CompetitionRLSpec, decode_policy_actions
 def test_rl_timing_contract_matches_full_match():
     spec = CompetitionRLSpec()
     spec.validate()
-    assert spec.physics_steps_per_action == 6
+    assert spec.physics_steps_per_action == 24
+    assert spec.frames_per_action == 6
+    assert spec.controller_hz == 30
     assert spec.episode_policy_steps == 1600
     assert spec.alliance == "blue"
 

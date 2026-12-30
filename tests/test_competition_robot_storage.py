@@ -5,6 +5,9 @@ import math
 import numpy as np
 import pytest
 
+from frc_rebuilt.rollers import AXES, DRUM, HOOD_ANGLE, ROLLERS, motor_targets
+from frc_rebuilt.rules import FUEL_RADIUS_M
+
 from frc_rebuilt.competition_robot import (
     BLUE_TRENCH_ALLIANCE_EDGE_Y_M,
     BLUE_TRENCH_CLEAR_X_MAX_M,
@@ -28,8 +31,6 @@ from frc_rebuilt.competition_robot import (
     DRIVER_ACCEL_LIMIT_MPS2,
     DRIVER_CONTROL_DT_S,
     INTAKE_CENTER_LOCAL,
-    INTAKE_PATH_LOCAL,
-    INTAKE_SIMULTANEOUS_LANES,
     CAD_VERTICAL_LOWER_M,
     FERRY_MAX_EXIT_SPEED_MPS,
     FERRY_AIM_TOLERANCE_DEG,
@@ -40,16 +41,9 @@ from frc_rebuilt.competition_robot import (
     FRONT_SIDE_POST_COLLIDERS,
     FEEDER_READY_LOCAL,
     FEEDER_TUNNEL_COLLIDERS,
-    HOPPER_ROLLER_COLLIDERS,
-    HOPPER_PRESSURE_CAPACITY,
     MUZZLE_LOCAL,
     ROBOT_ROOT_PATH,
     SHOOTER_CAGE_COLLIDERS,
-    SHOOTER_LANES,
-    SHOOTER_LANE_SPACING_M,
-    SHOOTER_LON_RAND_M,
-    SHOOTER_LON_STEP_M,
-    SHOOTER_ROW_HALF_WIDTH_M,
     STORAGE_EXTENDED_POSITION,
     STORAGE_EXTENDED_TOP_M,
     STORAGE_LOWERED_POSITION,
@@ -59,9 +53,9 @@ from frc_rebuilt.competition_robot import (
     CompetitionRobotController,
     camera_orientation_wxyz,
     _four_corner_soft_net_collision_blocks,
-    _four_corner_soft_net_segments,
+    NET_EXTENDED_CORNERS,
+    _net_side_panels,
     _hopper_slots,
-    _point_on_polyline,
     _storage_curve_segments,
     storage_top_m,
 )
@@ -137,12 +131,12 @@ def test_compact_start_pose_fits_beneath_blue_trench_and_faces_out():
 
 
 def test_onboard_camera_rig_is_trench_safe_and_bumper_protected():
-    assert CAMERA_RIG_REVISION == "unversioned_front_center"
+    assert CAMERA_RIG_REVISION == "roller_clearance_v1"
     assert CAMERA_RESOLUTION == (640, 360)
     assert CAMERA_RATE_HZ == 10
     assert CAMERA_BASELINE_NAMES == ("intake", "shooter", "navigation")
     assert CAMERA_ABLATION_NAMES == ("intake", "shooter", "navigation")
-    assert len(CAMERA_HOUSING_COLLIDERS) == 3
+    assert len(CAMERA_HOUSING_COLLIDERS) == 4
     for name, spec in CAMERA_RIG.items():
         center = np.asarray(spec["housing_center"], dtype=np.float64)
         half = np.asarray(spec["housing_half_extents"], dtype=np.float64)
@@ -166,18 +160,22 @@ def test_onboard_camera_rig_is_trench_safe_and_bumper_protected():
     assert lower[1] >= -BUMPER_OUTER_HALF_M
 
 
-def test_original_intake_observation_camera_contract_is_preserved():
+def test_camera_housings_stay_out_of_the_roller_nips():
     intake = CAMERA_RIG["intake"]
-    assert intake["parent_path"] == f"{ROBOT_ROOT_PATH}/CADMechanisms/Intake"
-    assert intake["position"] == pytest.approx((0.335, 0.0, 0.055))
-    assert intake["direction"] == pytest.approx((1.0, 0.0, -0.320))
+    assert intake["parent_path"] == f"{ROBOT_ROOT_PATH}/CADMechanisms/HorizontalExtension"
+    assert intake["position"] == pytest.approx((.548, 0., .435))
+    assert intake["direction"] == pytest.approx((1., 0., -.66))
     assert intake["hfov_deg"] == pytest.approx(110.0)
 
-    # The shooter and navigation cameras retain their existing contracts.
+    # Center paths through both roller pairs must clear the actual housings.
+    for name, center in (("intake", [.395, 0., .240]), ("shooter", MUZZLE_LOCAL)):
+        spec = CAMERA_RIG[name]
+        gap = np.abs(np.asarray(spec["housing_center"]) - center) - spec["housing_half_extents"]
+        assert np.linalg.norm(np.maximum(gap, 0)) > FUEL_RADIUS_M
     shooter = CAMERA_RIG["shooter"]
     navigation = CAMERA_RIG["navigation"]
-    assert shooter["position"] == pytest.approx((-0.462, 0.0, 0.530))
-    assert shooter["direction"] == pytest.approx((-1.0, 0.0, 0.250))
+    assert shooter["position"] == pytest.approx((-.527, .346, .530))
+    assert shooter["direction"] == pytest.approx((-1., -.12, .25))
     assert navigation["position"] == pytest.approx((-0.050, 0.430, 0.480))
     assert navigation["direction"] == pytest.approx((0.0, 1.0, -0.100))
 
@@ -277,36 +275,28 @@ def test_reference_four_bar_raises_without_uniformly_scaling_the_frame():
     assert abs(deployed_links[0][1][2] - deployed_links[1][1][2]) < 0.05
 
 
-def test_reference_soft_net_is_tied_at_four_corners_and_sags_between_them():
-    anchors = np.asarray(
-        [
-            [0.1892, -0.317, 0.727], [0.1892, 0.317, 0.727],
-            [0.50, -0.35, 0.528], [0.50, 0.35, 0.528],
-        ],
-        dtype=np.float32,
-    )
-    segments, returned_anchors = _four_corner_soft_net_segments(anchors)
-    assert returned_anchors == pytest.approx(anchors)
-    points = np.asarray([point for segment in segments for point in segment])
-    for anchor in anchors:
-        assert np.min(np.linalg.norm(points - anchor, axis=1)) < 1e-6
-    # At the middle, the straight corner-to-corner plane is z=0.6275 m.  The
-    # rope net must hang substantially below it, and even a free edge must sag.
-    center = points[np.argmin(np.linalg.norm(points[:, :2] - [0.3446, 0.0], axis=1))]
-    rear_edge = points[np.argmin(np.linalg.norm(points[:, :2] - [0.1892, 0.0], axis=1))]
-    assert center[2] < 0.50
-    assert rear_edge[2] < 0.70
+def test_net_contacts_follow_woven_roof_and_cover_the_observed_side_trap():
+    from frc_rebuilt.rope_net import NET_SAG_M, NET_THICKNESS_M, rope_points
+
+    points = rope_points(NET_EXTENDED_CORNERS)
+    blocks = _four_corner_soft_net_collision_blocks(NET_EXTENDED_CORNERS)
+    vertices = np.concatenate(blocks).reshape(-1, 3)
+    at_center = np.linalg.norm(vertices[:, :2] - [.3446, .0], axis=1) < 1e-5
+    mid = vertices[at_center, 2]
+    assert mid.mean() == pytest.approx(.6275 - NET_SAG_M)
+    assert np.ptp(mid) == pytest.approx(NET_THICKNESS_M, abs=1e-6)
+    assert np.min(np.linalg.norm(points - [.3446, 0., mid.mean()], axis=1)) < .003
+    for sign, panel in zip((-1, 1), _net_side_panels()):
+        # Was wedged at (.253, .304, .566) between the lower side and roof.
+        y = abs(panel[:, :, 1]).min()
+        assert .304 < y < .304 + FUEL_RADIUS_M
+        assert np.all(sign * panel[:, :, 1] > 0)
+        assert panel[:, :, 0].min() < .253 < panel[:, :, 0].max()
+        assert panel[:, :, 2].min() < .5 and panel[:, :, 2].max() >= .72
 
 
 def test_reference_net_has_a_watertight_solid_collision_skin():
-    anchors = np.asarray(
-        [
-            [0.1892, -0.317, 0.727], [0.1892, 0.317, 0.727],
-            [0.50, -0.35, 0.528], [0.50, 0.35, 0.528],
-        ],
-        dtype=np.float32,
-    )
-    blocks = _four_corner_soft_net_collision_blocks(anchors, resolution=6)
+    blocks = _four_corner_soft_net_collision_blocks(NET_EXTENDED_CORNERS, resolution=6)
     assert len(blocks) == 36
     assert all(block.shape == (12, 3, 3) for block in blocks)
     # Every tile is a closed prism, not an infinitely thin visual triangle.
@@ -316,119 +306,158 @@ def test_reference_net_has_a_watertight_solid_collision_skin():
         assert np.ptp(vertices[:, 2]) >= 0.018 - 1e-6
 
 
-def test_polyline_transport_does_not_jump_to_destination():
-    path = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0]], np.float32)
-    point, done = _point_on_polyline(path, 0.25)
-    assert not done
-    assert point == pytest.approx([0.25, 0.0, 0.0])
-    point, done = _point_on_polyline(path, 2.5)
-    assert done
-    assert point == pytest.approx([1.0, 1.0, 0.0])
+def test_braked_and_driven_axles():
+    off, _ = motor_targets(intake=False, feed=False, exit_mps=0., pitch_deg=90)
+    on, pitch = motor_targets(intake=True, feed=True, exit_mps=7., pitch_deg=70)
+    assert not any(off.values())
+    assert on["roller_pickup"] > 0 > on["roller_scoop"]
+    assert on["roller_launch_front"] > 0 > on["roller_launch_rear"]
+    assert on["roller_launch_front"] * .01905 == pytest.approx(-on["roller_launch_rear"] * .0508)
+    assert pitch == pytest.approx(math.radians(-1))
+    pickup, _ = motor_targets(intake=True, feed=False, exit_mps=0., pitch_deg=90)
+    assert pickup["roller_bed_0"] == pickup["roller_bridge"] == 0.
+    assert on["roller_bridge"] < 0.
+    assert pickup["roller_kicker"] == 0.
+    assert len(on) == len(ROLLERS)
+    assert all(0 < r.torque_nm < 100 for r in ROLLERS)
 
 
-def test_intake_visibly_conveys_one_ball_into_storage():
-    controller = stationary_controller()
-    controller.intake_on = True
-    fuel = FakeFuel(np.array([INTAKE_CENTER_LOCAL], np.float32))
-    assert controller.step_intake(fuel, set(), dt_s=1 / 30) == 0
-    assert list(controller.intake_transit) == [0]
-    original = fuel.positions[0].copy()
-    controller.step_intake(fuel, set(), dt_s=1 / 30)
-    fuel.positions += fuel.linear * (1 / 30)
-    assert np.linalg.norm(fuel.positions[0] - original) > 0.02
-    for _ in range(30):
-        controller.step_intake(fuel, set(), dt_s=1 / 30)
-        fuel.positions += fuel.linear * (1 / 30)
-    assert controller.magazine == [0]
-    assert not controller.intake_transit
+def test_preload_anchors_limit_foam_compression_to_1_2_mm_at_reset():
+    for roller in ROLLERS:
+        center = np.array([roller.x, 0., roller.z])
+        if roller.group == "launch" and roller.name != "launch_rear":
+            center += DRUM
+        gaps = np.linalg.norm((FEEDER_READY_LOCAL - center)[:, [0, 2]], axis=1)
+        assert gaps.min() >= FUEL_RADIUS_M + roller.radius - .0012, roller.name
 
 
-def test_horizontal_intake_accepts_three_balls_across_full_roller_at_once():
-    controller = stationary_controller()
-    controller.intake_on = True
-    positions = np.array(
-        [
-            INTAKE_CENTER_LOCAL + [0.00, -0.25, 0.00],
-            INTAKE_CENTER_LOCAL + [0.02, 0.00, 0.00],
-            INTAKE_CENTER_LOCAL + [-0.02, 0.25, 0.00],
-            INTAKE_CENTER_LOCAL + [0.04, 0.10, 0.00],
-        ],
-        np.float32,
-    )
-    fuel = FakeFuel(positions)
-    controller.step_intake(fuel, set(), dt_s=1 / 30)
-    assert INTAKE_SIMULTANEOUS_LANES == 3
-    assert len(controller.intake_transit) == 3
-    assert len(controller.intake_lane_y) == 3
-    assert min(controller.intake_lane_y.values()) < -0.20
-    assert max(controller.intake_lane_y.values()) > 0.20
+def test_hood_reconstructs_step_positions_and_uniform_squeeze():
+    for name, part in (("launch_front", "Hood Roller _1_"), ("launch_top", "Hood Roller _2_")):
+        r = next(r for r in ROLLERS if r.name == name)
+        c, s = math.cos(HOOD_ANGLE), math.sin(HOOD_ANGLE)
+        assert DRUM[0] + c*r.x - s*r.z == pytest.approx(AXES[part][0])
+        assert DRUM[2] + s*r.x + c*r.z == pytest.approx(AXES[part][1])
+        assert math.hypot(r.x, r.z) - .0508 - r.radius == pytest.approx(.132, abs=.0001)
 
 
-def test_three_balls_stage_in_rigid_feeder_without_firing():
-    controller = stationary_controller()
-    fuel = FakeFuel(np.array(_hopper_slots()[:5], np.float32))
-    controller.magazine = list(range(5))
-    controller.captured_indices = set(controller.magazine)
-    controller.pen_reserved = set(controller.magazine)
-    for _ in range(35):
-        controller._step_feeder(fuel, 1 / 30)
-    assert set(controller.feeder_queue) == set(range(5))
-    assert fuel.positions[controller.feeder_queue] == pytest.approx(
-        FEEDER_READY_LOCAL[:5], abs=0.02
-    )
-    assert controller.shots_fired == 0
+def test_frozen_contact_never_conveys_fuel_or_generates_reward():
+    c = stationary_controller()
+    c.intake_on = True
+    fuel = FakeFuel([INTAKE_CENTER_LOCAL])
+    for _ in range(90):
+        assert c.step_intake(fuel, set()) == 0
+    assert set(c.intake_transit) == {0}
+    assert not c.magazine
+    assert np.array_equal(fuel.positions[0], INTAKE_CENTER_LOCAL)
+    assert not fuel.linear.any() and not fuel.angular.any()
 
 
-def test_feeder_holds_eight_balls_as_two_rows_of_four_inside_turret():
-    controller = stationary_controller()
-    fuel = FakeFuel(np.array(_hopper_slots(), np.float32))
-    controller.magazine = list(range(8))
-    controller.captured_indices = set(controller.magazine)
-    controller.pen_reserved = set(controller.magazine)
-    for _ in range(45):
-        controller._step_feeder(fuel, 1 / 30)
-    assert set(controller.feeder_queue) == set(range(8))
-    assert fuel.positions[controller.feeder_queue] == pytest.approx(
-        FEEDER_READY_LOCAL, abs=0.02
-    )
-    assert np.unique(np.round(FEEDER_READY_LOCAL[:, 2], 3)) == pytest.approx(
-        [0.215, 0.371]
-    )
-    for height in (0.215, 0.371):
-        row = FEEDER_READY_LOCAL[np.isclose(FEEDER_READY_LOCAL[:, 2], height)]
-        assert len(row) == 4
-    assert HOPPER_PRESSURE_CAPACITY > len(controller.feeder_queue)
+def test_occupancy_detects_real_entry_excludes_pending_and_forgets_spills():
+    c = stationary_controller()
+    fuel = FakeFuel([[.16, .10, .30], [.15, -.1, .31], [-.275, -.23, .30]])
+    assert c.step_intake(fuel, {1}) == 2
+    assert set(c.magazine) == {0, 2}
+    assert c.feeder_queue == [2]
+    assert c.step_intake(fuel, {1}) == 0
+    fuel.positions[0] = [1.8, 0., .075]
+    assert c.step_intake(fuel, {1}) == 0
+    assert c.captured_indices == c.pen_reserved == {2}
+    assert c.balls_collected == 2 and not c.shots_fired
 
 
-def test_full_hopper_stalls_intake_instead_of_pressurising_body():
-    controller = stationary_controller()
-    controller.intake_on = True
-    positions = np.tile(INTAKE_CENTER_LOCAL, (HOPPER_PRESSURE_CAPACITY + 1, 1))
-    fuel = FakeFuel(positions)
-    controller.captured_indices = set(range(HOPPER_PRESSURE_CAPACITY))
-    controller.pen_reserved = set(controller.captured_indices)
-    controller.step_intake(fuel, set(), dt_s=1 / 30)
-    assert not controller.intake_transit
+def test_fold_interlock_tracks_actual_obstructions():
+    c = stationary_controller()
+    fuel = FakeFuel([[.26, 0., .4]])
+    c.sync_magazine(fuel)
+    c.set_storage_extended(False)
+    c.step_mechanisms()
+    assert c.intake_extension == 1
+    fuel.positions[0] = FEEDER_READY_LOCAL[0]
+    c.sync_magazine(fuel)
+    c.step_mechanisms()
+    assert c.intake_extension < 1
 
 
-def test_blocked_intake_release_waits_at_nip():
-    controller = stationary_controller()
-    release = np.array([0.42, 0.0, 0.32], np.float32)
-    fuel = FakeFuel(np.array([release, release + [0.05, 0.0, 0.0]], np.float32))
-    final_waypoint = len(INTAKE_PATH_LOCAL) - 1
-    controller.intake_transit[0] = final_waypoint
-    controller.intake_lane_y[0] = 0.0
-    controller._sync_intake_transit(fuel, 1 / 30)
-    assert controller.intake_transit[0] == final_waypoint
-    assert 0 not in controller.captured_indices
+def test_foam_drum_trim_leaves_pitch_and_feeder_unchanged():
+    c = _posed_controller(1.52, -5.74)
+    stock = c.solve_auto_aim("blue")
+    c.score_roller_scale = .94
+    calibrated = c.solve_auto_aim("blue")
+    assert calibrated["speed_mps"] == pytest.approx(stock["speed_mps"]*.94)
+    assert calibrated["motor_target_rps"] == pytest.approx(stock["motor_target_rps"]*.94)
+    for name in ("desired_yaw_rad","guide_mps","pitch_deg","valid","aligned"):
+        assert calibrated[name] == stock[name]
+
+
+@pytest.mark.parametrize("point", [[.164, 0., .324], [.42, 0., .15]])
+def test_fold_waits_for_bed_or_intake_to_clear(point):
+    c = stationary_controller()
+    c.sync_magazine(FakeFuel([point]))
+    c.set_storage_extended(False)
+    c.step_mechanisms()
+    assert c.mechanism_phase == "FEEDER_STAGING"
+    assert c.intake_extension == 1.
+
+
+def test_compact_hood_will_not_pitch_above_the_trench_limit():
+    c = stationary_controller()
+    fuel = FakeFuel(FEEDER_READY_LOCAL)
+    c.snap_storage_state(False)
+    c.fire_setpoint(fuel, c.solve_auto_aim("blue"), 0.)
+    assert not c._feed and c._wheel_mps == 0.
+    assert c._pitch_deg == 90.
+
+
+def test_hub_requires_both_downward_crossings_in_the_same_funnel():
+    from frc_rebuilt.isaac_scene import HubRouter
+
+    y = HubRouter.HUBS["blue"]["sensor_y"]
+    # A fast drop, a ball already below the rim, a rim miss, an upward
+    # flight, a throat miss, and a red shot.
+    fuel = FakeFuel([[0, y, 2], [0, y, 1.6], [.6, y, 2],
+                     [0, y, 1.2], [.35, y, 2], [0, -y, 2]])
+    router = HubRouter(fuel, fuel.count)
+    router.step(0.)
+    fuel.positions[:, 2] = [1.2, 1.2, 1.6, 2., 1.6, 1.2]
+    router.step(.03)
+    fuel.positions[[2, 4], 0] = [0., .35]
+    fuel.positions[[2, 4], 2] = 1.2
+    router.step(.06)
+    assert router.detected == 2
+    assert sorted(router.score_events) == [("blue", 0), ("red", 5)]
+    assert set(router.pending) == {0, 5}
+    assert np.linalg.norm(fuel.positions[0] - fuel.positions[5]) > .15
+    router.step(4.)
+    assert router.released == 2 and not router.pending
+    # A slow or stationary robot may possess a returned ball indefinitely.
+    fuel.positions[0] = [.4, -6., .45]
+    router.step(8.)
+    assert fuel.positions[0] == pytest.approx([.4, -6., .45])
+
+
+def test_rim_bounce_cancels_entry_and_inactive_hub_still_returns_fuel():
+    from frc_rebuilt.isaac_scene import HubRouter
+
+    y = HubRouter.HUBS["blue"]["sensor_y"]
+    fuel = FakeFuel([[0., y, 2.]])
+    router = HubRouter(fuel, 1)
+    router.match_first_inactive = "blue"
+    for tick, height in enumerate((2., 1.6, 2.)):
+        fuel.positions[0, 2] = height
+        router.step(40. + .03 * tick)
+    assert not router.funnel_entry and not router.detected
+    fuel.positions[0, 2] = 1.2
+    router.step(40.1)
+    assert router.detected == 1 and not router.score_events
+    router.step(44.)
+    assert router.released == 1
 
 
 def test_mechanism_collision_proxies_are_complete_and_trench_safe():
-    assert len(HOPPER_ROLLER_COLLIDERS) == 5
     assert len(UPPER_SIDE_BOARD_COLLIDERS) == 2
     assert len(FRONT_SIDE_POST_COLLIDERS) == 2
-    assert len(FEEDER_TUNNEL_COLLIDERS) == 5
-    assert len(SHOOTER_CAGE_COLLIDERS) == 3
+    assert len(FEEDER_TUNNEL_COLLIDERS) == 4
+    assert len(SHOOTER_CAGE_COLLIDERS) == 2
     compact_side_top = max(
         center[2] + half[2] - CAD_VERTICAL_LOWER_M
         for half, center in UPPER_SIDE_BOARD_COLLIDERS
@@ -440,73 +469,35 @@ def test_mechanism_collision_proxies_are_complete_and_trench_safe():
     assert front_post_top < 22.25 * 0.0254
 
 
-def test_robot_large_roller_releases_at_most_three_abreast():
-    controller = stationary_controller()
-    fuel = FakeFuel(np.zeros((8, 3), np.float32))
-    controller.magazine = list(range(8))
-    controller.pen_reserved = set(controller.magazine)
-    solution = {
-        "setpoint": controller.control.solve_shot(
-            robot_xy=np.array([1.52, -5.55]),
-            robot_velocity_xy=np.zeros(2),
-            hub_xy=np.array([-0.0199, -3.6874]),
-        )
-    }
-    first = controller.fire_setpoint(fuel, solution, now_s=10.0)
-    assert first == 0
-    count = len(controller.last_fired_indices)
-    assert 1 <= count <= SHOOTER_LANES
-    assert controller.last_fired_indices == list(range(count))
-    assert controller.magazine == list(range(count, 8))
-    assert controller.shots_fired == count
-    assert controller.volleys_fired == 1
-    # Full-width drum release: spawns stay inside the row, never behind the
-    # muzzle gate, and can never interpenetrate (FUEL diameter 0.152 m).
-    spawned = fuel.positions[:count].astype(np.float64)
-    velocity = controller.control.launch_velocity_world(
-        solution["setpoint"], np.zeros(2)
-    )
-    direction = velocity / np.linalg.norm(velocity)
-    muzzle_center = MUZZLE_LOCAL.astype(np.float64) + direction * 0.14
-    lateral = np.array([0.0, 1.0, 0.0])
-    lon_axis = direction - float(direction @ lateral) * lateral
-    lon_axis = lon_axis / np.linalg.norm(lon_axis)
-    axes = np.stack([lateral, lon_axis], axis=1)
-    coords, *_ = np.linalg.lstsq(axes, (spawned - muzzle_center).T, rcond=None)
-    lats, lons = coords[0], coords[1]
-    assert np.all(np.abs(lats) <= SHOOTER_ROW_HALF_WIDTH_M + 1e-5)
-    assert np.all(lons >= -1e-5)
-    assert np.all(lons <= (count - 1) * SHOOTER_LON_STEP_M + SHOOTER_LON_RAND_M + 1e-5)
-    for i in range(count):
-        for j in range(i + 1, count):
-            assert float(np.linalg.norm(spawned[i] - spawned[j])) >= 0.152
+def test_fire_request_alone_cannot_move_consume_or_redirect_a_ball():
+    c = stationary_controller()
+    fuel = FakeFuel(FEEDER_READY_LOCAL)
+    c.preload(fuel)
+    initial = fuel.positions.copy()
+    sol = c.solve_auto_aim("blue")
+    for tick in range(20):
+        c.fire_setpoint(fuel, sol, tick / 30)
+        c.step_intake(fuel, set())
+    assert c.magazine == list(range(8))
+    assert c.shots_fired == 0
+    assert np.array_equal(initial, fuel.positions)
+    assert not fuel.linear.any() and not fuel.angular.any()
 
 
-def test_robot_large_roller_regroups_later_volleys():
-    controller = stationary_controller()
-    fuel = FakeFuel(FEEDER_READY_LOCAL.copy())
-    controller.magazine = list(range(8))
-    controller.captured_indices = set(controller.magazine)
-    controller.pen_reserved = set(controller.magazine)
-    solution = {
-        "setpoint": controller.control.solve_shot(
-            robot_xy=np.array([1.52, -5.55]),
-            robot_velocity_xy=np.zeros(2),
-            hub_xy=np.array([-0.0199, -3.6874]),
-        )
-    }
-    volley_sizes = []
-    for attempt in range(8):
-        if not controller.magazine:
-            break
-        for _ in range(30):
-            controller._step_feeder(fuel, 1 / 30)
-        controller.fire_setpoint(fuel, solution, now_s=10.0 + 0.3 * attempt)
-        volley_sizes.append(len(controller.last_fired_indices))
-    assert sum(volley_sizes) == 8
-    assert all(1 <= size <= 3 for size in volley_sizes)
-    assert 3 in volley_sizes
-    assert len(set(volley_sizes)) > 1
+def test_only_observed_muzzle_exits_produce_a_single_shot_event():
+    c = stationary_controller()
+    fuel = FakeFuel([[-.28, 0., .46], [-.29, .18, .43], [.05, 0., .45]])
+    c.fire_setpoint(fuel, c.solve_auto_aim("blue"), 0.)
+    c.step_intake(fuel, set())
+    fuel.positions[:] = [[-.34, 0., .64], [-.32, .85, .60], [.05, 0., .9]]
+    c.step_intake(fuel, set())
+    c.step_intake(fuel, set())
+    assert not c.magazine
+    assert c.shots_fired == 1
+    assert c.update(fuel, .2, "blue", allow_drive=False)["fired_indices"] == [0]
+    assert c.update(fuel, .3, "blue", allow_drive=False)["fired_indices"] == []
+    c.reset_match_state()
+    assert c.shots_fired == 0 and not c._feed
 
 
 def _posed_controller(x: float, y: float) -> CompetitionRobotController:
@@ -553,7 +544,7 @@ def test_ferry_side_lane_returns_fuel_to_own_half():
     drop = horizontal_range * math.tan(theta) - 9.81 * horizontal_range**2 / (
         2.0 * setpoint.exit_speed_mps**2 * math.cos(theta) ** 2
     )
-    assert drop == pytest.approx(0.076 - 0.60, abs=1e-6)
+    assert drop == pytest.approx(FUEL_RADIUS_M - 0.60, abs=1e-6)
 
 
 def test_ferry_uses_fast_two_degree_alignment_gate():
@@ -626,3 +617,47 @@ def test_rigid_storage_gate_needs_no_scripted_inward_velocity():
     assert fuel.positions == pytest.approx(before)
     assert fuel.linear[0] == pytest.approx([0.0, 0.0, 0.0])
     assert controller.retention_corrections == 0
+
+
+def test_added_roller_supports_the_dead_spot_and_clears_the_folding_intake():
+    from frc_rebuilt.competition_robot import CAD_INTAKE_PIVOT, INTAKE_STOW_ANGLE_DEG
+
+    bridge = next(r for r in ROLLERS if r.name == "bridge")
+    point = np.array([bridge.x, bridge.z])
+    # At the former jam coordinates the ball center is inside the new shaft.
+    assert abs(.266) < bridge.width / 2
+    assert np.linalg.norm(point - [.224, .212]) < bridge.radius
+    pivot = CAD_INTAKE_PIVOT[[0, 2]]
+    angles = np.radians(np.linspace(0, INTAKE_STOW_ANGLE_DEG, 101))
+    c, s = np.cos(angles), np.sin(angles)
+    for r in ROLLERS:
+        if r.group in ("intake", "transfer"):
+            x, z = [r.x, r.z] - pivot
+            arc = np.column_stack([c * x + s * z, -s * x + c * z]) + pivot
+            gap = np.linalg.norm(arc - point, axis=1) - r.radius - bridge.radius
+            assert gap.min() > .005, r.name
+
+
+def test_full_throat_pauses_on_control_ticks_and_restarts_with_progress():
+    c = stationary_controller()
+    c.intake_on = True
+    assert not c.intake_running
+    fuel = FakeFuel([[.411, .09, .14], [.0, -.1, .62], [.39, -.08, .22]])
+    for _ in range(90):
+        c.sync_magazine(fuel)
+    assert c.intake_running
+    for _ in range(18):
+        c.step_mechanisms()
+    assert c.intake_on and not c.intake_running
+    c._feed = True
+    assert c.intake_running
+    c._feed = False
+    fuel.positions[2] = [.19, -.08, .36]
+    c.sync_magazine(fuel)
+    assert c.intake_running
+    c.chassis_velocity = lambda: (np.array([.55, 0., 0.]), 0.)
+    for _ in range(35):
+        c.step_mechanisms()
+    assert c.intake_running
+    c.reset_match_state()
+    assert not c.intake_running and not c._intake_stall_s

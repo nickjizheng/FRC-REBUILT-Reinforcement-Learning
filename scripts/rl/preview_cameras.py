@@ -1,9 +1,7 @@
 """Render and benchmark the real chassis-mounted onboard camera rig.
 
-The robot builder authors three physical cameras and conservative protected
-housing colliders.  This tool validates the irreducible two-camera baseline
-(intake + rear shooter) and, with ``--include-navigation``, the optional third
-navigation camera under identical conditions.
+The default rig includes intake, shooter and navigation. Pass --two-camera
+to measure the earlier intake and shooter configuration.
 """
 from __future__ import annotations
 
@@ -24,10 +22,12 @@ os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-FUEL_DIAMETER_M = 0.152
+from frc_rebuilt.rl.camera import CAMERA_KIT_ARGS, CameraFrameError, read_camera_batch
+from frc_rebuilt.rollers import PHYSICS_HZ, step_frame
+from frc_rebuilt.rules import FUEL_RADIUS_M, OFFICIAL_MATCH_FUEL
+
 POLICY_ACTION_REPEAT = 6
 CAMERA_READY_MAX_FRAMES = 90
-CAMERA_READY_STD_THRESHOLD = 1.0
 
 
 def parse_args() -> argparse.Namespace:
@@ -39,7 +39,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="run the legacy intake+shooter ablation instead of the 3-view baseline",
     )
-    parser.add_argument("--max-fuel", type=int, default=456)
+    parser.add_argument("--max-fuel", type=int, default=OFFICIAL_MATCH_FUEL)
     parser.add_argument("--benchmark-transitions", type=int, default=30)
     parser.add_argument(
         "--out",
@@ -96,13 +96,12 @@ def image_metrics(rgb: np.ndarray) -> dict[str, float | int]:
 
 
 def expected_ball_pixels(width: int, hfov_deg: float) -> dict[str, float]:
-    result = {}
-    for distance in (0.25, 0.5, 1.0, 2.0, 4.0, 6.0):
-        angle = 2.0 * math.atan(FUEL_DIAMETER_M / (2.0 * distance))
-        result[f"{distance:g}m"] = round(
-            width * angle / math.radians(hfov_deg), 2
-        )
-    return result
+    """Pinhole diameter of a sphere centered on the optical axis."""
+    focal_px = width / (2 * math.tan(math.radians(hfov_deg) / 2))
+    return {
+        f"{d:g}m": round(2 * focal_px * FUEL_RADIUS_M / math.sqrt(d*d - FUEL_RADIUS_M**2), 2)
+        for d in (0.25, 0.5, 1.0, 2.0, 4.0, 6.0)
+    }
 
 
 def gpu_memory_used_mb() -> int | None:
@@ -129,6 +128,7 @@ def percentile(values: list[float], q: float) -> float:
 
 def main() -> None:
     args = parse_args()
+    sys.argv = sys.argv[:1]
     from isaacsim import SimulationApp
 
     from frc_rebuilt.competition_robot import (
@@ -155,6 +155,7 @@ def main() -> None:
             "width": CAMERA_RESOLUTION[0],
             "height": CAMERA_RESOLUTION[1],
             "multi_gpu": False,
+            "extra_args": list(CAMERA_KIT_ARGS),
         }
     )
     manifest: dict[str, object] = {
@@ -190,7 +191,7 @@ def main() -> None:
             articulated_robot=True,
         ).build()
         sim = SimulationContext(
-            physics_dt=1 / 60,
+            physics_dt=1 / PHYSICS_HZ,
             rendering_dt=1 / 60,
             stage_units_in_meters=1.0,
         )
@@ -202,6 +203,7 @@ def main() -> None:
         fuel.initialize()
         controller = CompetitionRobotController()
         controller.initialize(robot)
+        controller.snap_storage_state(False)
 
         cameras: dict[str, Camera] = {}
         for name in camera_names:
@@ -212,52 +214,17 @@ def main() -> None:
             camera.initialize()
             cameras[name] = camera
 
+        rig = {(0, name): cam for name, cam in cameras.items()}
+
         def wait_for_camera_frames(context: str) -> dict[str, np.ndarray]:
-            """Wait for every RTX render product to publish a real frame.
-
-            Isaac can return allocated, correctly shaped, but all-black buffers
-            while several render products are starting.  A fixed eight-frame
-            delay happened to work for two cameras and raced with the optional
-            third camera.  Gate captures on content instead so benchmark output
-            can never silently contain startup frames.
-            """
-
-            latest: dict[str, np.ndarray] = {}
-            for frame_index in range(1, CAMERA_READY_MAX_FRAMES + 1):
+            for attempt in range(CAMERA_READY_MAX_FRAMES):
                 sim.step(render=True)
-                latest = {
-                    name: np.asarray(camera.get_rgba()).copy()
-                    for name, camera in cameras.items()
-                }
-                ready = all(
-                    image.size > 0
-                    and image.ndim == 3
-                    and image.shape[-1] >= 3
-                    and float(image[..., :3].std()) > CAMERA_READY_STD_THRESHOLD
-                    for image in latest.values()
-                )
-                if ready:
-                    if frame_index > 1:
-                        print(
-                            f"CAMERA_READY context={context} frames={frame_index}",
-                            flush=True,
-                        )
-                    return latest
-            diagnostics = {
-                name: {
-                    "shape": list(image.shape),
-                    "rgb_std": (
-                        round(float(image[..., :3].std()), 3)
-                        if image.size and image.ndim == 3
-                        else None
-                    ),
-                }
-                for name, image in latest.items()
-            }
-            raise RuntimeError(
-                f"camera render products did not become ready for {context}: "
-                f"{json.dumps(diagnostics)}"
-            )
+                try:
+                    batch = read_camera_batch(rig, camera_names, CAMERA_RESOLUTION, 1, sim=sim)
+                    return dict(zip(camera_names, batch[0]))
+                except CameraFrameError as exc:
+                    if attempt == CAMERA_READY_MAX_FRAMES - 1:
+                        raise CameraFrameError(f"{context}: {exc}") from exc
 
         # Force all render products through their asynchronous startup before
         # any articulation motion or benchmark timing.
@@ -272,7 +239,7 @@ def main() -> None:
             robot.set_angular_velocity(np.zeros(3, np.float32))
             for _ in range(5):
                 controller.drive(0.0, 0.0, 0.0)
-                sim.step(render=False)
+                step_frame(sim, render=False)
 
         def set_compact(compact: bool) -> None:
             controller.set_storage_extended(not compact)
@@ -280,20 +247,21 @@ def main() -> None:
             for _ in range(180):
                 controller.step_mechanisms(1 / 60)
                 controller.drive(0.0, 0.0, 0.0)
-                sim.step(render=False)
+                step_frame(sim, render=False)
                 if controller.mechanism_phase == target_phase:
                     # Give the physical joints time to settle onto their targets.
                     for _ in range(20):
                         controller.drive(0.0, 0.0, 0.0)
-                        sim.step(render=False)
+                        step_frame(sim, render=False)
                     break
 
         def place_calibration_balls() -> None:
             positions: list[list[float]] = []
-            # Robot is placed at the origin with yaw=0 for this capture.
-            for distance in (0.25, 0.5, 1.0, 2.0, 4.0, 6.0):
-                positions.append([distance, -0.06, 0.077])
-                positions.append([-distance, 0.06, 0.077])
+            # Two rows on open carpet, outside the robot footprint, the neutral
+            # pile and the guardrails. Distances here are chassis coordinates.
+            for distance in (0.85, 1.25, 2.0, 3.0):
+                positions.append([distance, 1.60, FUEL_RADIUS_M + 0.001])
+                positions.append([-distance, 1.60, FUEL_RADIUS_M + 0.001])
             count = min(len(positions), args.max_fuel)
             indices = np.arange(count, dtype=np.int32)
             fuel.set_world_poses(
@@ -340,26 +308,19 @@ def main() -> None:
                     flush=True,
                 )
 
-        # Deployed field views.
+        set_robot_pose((0.0, 1.60, 0.01), 0.0)
         set_compact(False)
-        set_robot_pose((0.0, 0.0, 0.01), 0.0)
         place_calibration_balls()
         capture("calibration_deployed")
 
-        # Formal match spawn: intake looks out to neutral, rear camera looks at
-        # the alliance HUB through the trench.
-        set_robot_pose(BLUE_TRENCH_START_TRANSLATION, BLUE_TRENCH_START_YAW_DEG)
-        capture("spawn_deployed")
-
-        # Representative neutral-zone scoring pose.  Chassis +X points north,
-        # hence rear -X points toward the blue HUB.
-        set_robot_pose((0.0, -1.2, 0.01), 90.0)
+        # The deployed robot cannot fit under the trench roof.
+        set_robot_pose((BLUE_TRENCH_START_TRANSLATION[0], -2.2, 0.01), BLUE_TRENCH_START_YAW_DEG)
+        capture("trench_exit_deployed")
+        set_robot_pose((0.0, -1.6, 0.01), 90.0)
         capture("hub_range_deployed")
 
-        # Compact under the real trench roof validates camera self-occlusion and
-        # the physical camera envelope at the accepted match start.
-        set_robot_pose(BLUE_TRENCH_START_TRANSLATION, BLUE_TRENCH_START_YAW_DEG)
         set_compact(True)
+        set_robot_pose(BLUE_TRENCH_START_TRANSLATION, BLUE_TRENCH_START_YAW_DEG)
         capture("trench_compact")
 
         # Ten-Hz camera loop: five physics-only frames followed by one rendered
@@ -372,11 +333,12 @@ def main() -> None:
             for _ in range(POLICY_ACTION_REPEAT - 1):
                 start = time.perf_counter()
                 controller.drive(0.0, 0.0, 0.0)
-                sim.step(render=False)
+                step_frame(sim, render=False)
                 no_render_ms.append((time.perf_counter() - start) * 1000.0)
             start = time.perf_counter()
             controller.drive(0.0, 0.0, 0.0)
             sim.step(render=True)
+            read_camera_batch(rig, camera_names, CAMERA_RESOLUTION, 1, sim=sim)
             render_ms.append((time.perf_counter() - start) * 1000.0)
             transition_ms.append((time.perf_counter() - transition_start) * 1000.0)
 
@@ -386,7 +348,7 @@ def main() -> None:
                 1000.0 / statistics.mean(transition_ms), 3
             ),
             "physics_steps_per_s": round(
-                POLICY_ACTION_REPEAT
+                POLICY_ACTION_REPEAT * (PHYSICS_HZ // 60)
                 * 1000.0
                 / statistics.mean(transition_ms),
                 3,

@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +17,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import numpy as np
 
-from frc_rebuilt.competition_robot import CAMERA_RIG_REVISION
+from frc_rebuilt.competition_robot import CAMERA_RIG_REVISION, PHYSICS_CONTRACT
 from frc_rebuilt.rl.cycle_v2 import ROUTE_EFFICIENCY_REVISION, STAGE_D_REVISIONS
 from frc_rebuilt.rl.policy_v2 import (
     ACTION_POLICY,
@@ -25,9 +26,11 @@ from frc_rebuilt.rl.policy_v2 import (
     RETURN_SKILL_PRELOAD,
     SCHEMA_VERSION,
     V2_PROPRIO_DIM,
+    check_camera_transfer,
+    validate_composite_metadata,
 )
 from frc_rebuilt.rl.replay import Batch, ReplayRing
-from frc_rebuilt.rl.replay_v2 import CapturedEpisode
+from frc_rebuilt.rl.replay_v2 import CONTRACT_FIELD, CapturedEpisode, ferry_eligible
 
 FIRST_PHASE_INDEX = LEGACY_PROPRIO_DIM
 V2_FEATURE_NAMES = (
@@ -701,6 +704,11 @@ def _summarize_actor_interval_metrics(
 def _validate_resume_metadata(metadata: object, expected: dict[str, object]) -> None:
     if not isinstance(metadata, dict):
         raise ValueError("30-wide resume is missing Stage C v2 metadata")
+    if "physics_contract" in expected and metadata.get("physics_contract") != expected["physics_contract"]:
+        raise ValueError(
+            "v2 resume physics_contract differs or is missing. For policy transfer "
+            "use --warm-start-policy with a fresh output and replay directory."
+        )
     # 2026-07-28: postdump_require_target_load selects a lane SUCCESS MILESTONE
     # (termination), not a reward magnitude.  Exempt at the validator so every
     # call site (resume, weights transport, seedmine source) treats it alike.
@@ -1024,7 +1032,7 @@ def _allow_actor_q_center_fraction_mismatch(
 def _elite_tier(stats: object) -> str | None:
     """Protect multi-cycle completions above cycle-2 and return near-successes."""
 
-    if not isinstance(stats, dict):
+    if not isinstance(stats, dict) or stats.get("terminal_reason") == "unhealthy":
         return None
     route_gate_active = _ROUTE_GATE_ENABLED and "ramp_out_attempts" in stats
     reset_mode = _episode_reset_mode(stats)
@@ -1262,7 +1270,7 @@ def _archive_elite_episode(
     directory.mkdir(parents=True, exist_ok=True)
     name = (
         f"elite_{pool}_{tier}_c{collector}_e{env_index}_n{episode_seq}_"
-        f"p{policy_steps}_{time.time_ns()}.npz"
+        f"p{policy_steps}_{time.time_ns()}_{uuid.uuid4().hex}.npz"
     )
     path = directory / name
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -1467,6 +1475,12 @@ def _load_seedmine_archive_record(
         raise ValueError(
             "seed-mine actor custody requires deterministic action_mode"
         )
+    for key in ("physics_contract", "stage_d_ferry", "camera_rig_revision", "template_sha256"):
+        wanted = expected_contract.get(key)
+        if key == "stage_d_ferry":
+            wanted = bool(wanted) and ferry_eligible(episode.get("mode"))
+        if key in expected_contract and episode.get(key) != wanted:
+            raise ValueError(f"seed-mine capture mismatch for {key}")
     if episode.get("mode") not in ("full", "return"):
         raise ValueError("seed-mine archive reset mode is not supported")
     if episode.get("mode") == "full" and "full_episode_s" in expected_contract:
@@ -1683,6 +1697,11 @@ def main() -> None:
         "--group-weights", default="full=.25,postdump=.25,collect=.25,return=.25"
     )
     ap.add_argument("--resume", required=True)
+    ap.add_argument(
+        "--warm-start-policy",
+        action="store_true",
+        help="copy only the encoder and actor from --resume into a fresh learner",
+    )
     ap.add_argument("--camera-rig-revision", required=True)
     ap.add_argument("--template-sha256", required=True)
     ap.add_argument(
@@ -2003,7 +2022,7 @@ def main() -> None:
         char not in "0123456789abcdef" for char in str(args.template_sha256)
     ):
         raise ValueError("--template-sha256 must be a lowercase SHA-256 digest")
-    if bool(args.allow_camera_rig_migration):
+    if args.allow_camera_rig_migration and not args.warm_start_policy:
         if not bool(args.train_encoder):
             raise ValueError("camera-rig migration requires --train-encoder")
         if not bool(args.reset_schedules_on_resume):
@@ -2253,7 +2272,7 @@ def main() -> None:
     import torch
 
     from frc_rebuilt.rl import distributed as D
-    from frc_rebuilt.rl.checkpoint_v2 import load_legacy_checkpoint_into_v2
+    from frc_rebuilt.rl.checkpoint_v2 import initialize_policy_only, load_legacy_checkpoint_into_v2
     from frc_rebuilt.rl.drqv2 import DrQConfig, DrQV2Agent
     from frc_rebuilt.rl.prefix_takeover import (
         AnchorSampler,
@@ -2294,9 +2313,39 @@ def main() -> None:
     camera_rig_parent_revision: str | None = None
     camera_rig_parent_template_sha256: str | None = None
     reward_revision_parent_sha256: str | None = None
-    if resume_cols == new_cols:
+    if args.warm_start_policy:
+        parent_sha = _sha256_file(args.resume)
+        expanded_legacy = resume_cols == legacy_cols
+        if expanded_legacy:
+            if parent_sha != prefix_sha256:
+                raise ValueError("legacy policy transfer must exactly match --prefix-checkpoint")
+            parent = resume_payload.get("stagec_v2") or {}
+        else:
+            parent = validate_composite_metadata(resume_payload.get("stagec_v2"), prefix_sha256)
+        parent_rig = check_camera_transfer(
+            parent, CAMERA_RIG_REVISION, allow_migration=args.allow_camera_rig_migration
+        )
+        if parent_rig != CAMERA_RIG_REVISION:
+            camera_rig_migrated = True
+            camera_rig_parent_checkpoint_sha256 = parent_sha
+            camera_rig_parent_revision = parent_rig
+            camera_rig_parent_template_sha256 = parent.get("template_sha256")
+        initialize_policy_only(
+            agent, resume_payload,
+            source_proprio_dim=LEGACY_PROPRIO_DIM if expanded_legacy else V2_PROPRIO_DIM,
+        )
+        run_updates = schedule_origin = elite_updates = restored_actor_updates = 0
+        reward_revision_parent_sha256 = parent_sha
+        agent.explore_offset = _initial_explore_offset(
+            agent.train_steps, stddev_start=args.stddev_start, stddev_end=args.stddev_end,
+            stddev_steps=args.stddev_steps, initial_stddev=args.initial_stddev,
+        )
+        print(f"V2_POLICY_TRANSFER parent={parent_sha} physics={PHYSICS_CONTRACT}", flush=True)
+    elif resume_cols == new_cols:
         old_meta = resume_payload.get("stagec_v2")
         expected_resume = {
+            "physics_contract": PHYSICS_CONTRACT,
+            "stage_d_ferry": bool(args.stage_d_ferry),
             "schema_version": SCHEMA_VERSION,
             "proprio_dim": V2_PROPRIO_DIM,
             "dump_on_press": True,
@@ -2465,6 +2514,9 @@ def main() -> None:
             else int(resume_payload.get("actor_updates", 0))
         )
     elif resume_cols == legacy_cols:
+        check_camera_transfer(
+            resume_payload.get("stagec_v2") or {}, CAMERA_RIG_REVISION, allow_migration=False
+        )
         resume_sha256 = _sha256_file(args.resume)
         if resume_sha256 != prefix_sha256:
             raise ValueError(
@@ -2502,6 +2554,9 @@ def main() -> None:
     wdir.mkdir(parents=True, exist_ok=True)
 
     metadata = {
+        "physics_contract": PHYSICS_CONTRACT,
+        "stage_d_ferry": bool(args.stage_d_ferry),
+        "intake_during_return": bool(args.intake_during_return),
         "schema_version": SCHEMA_VERSION,
         "proprio_dim": V2_PROPRIO_DIM,
         "legacy_proprio_dim": LEGACY_PROPRIO_DIM,
@@ -2548,6 +2603,10 @@ def main() -> None:
         "schedule_origin_updates": int(schedule_origin),
     }
     metadata.update(route_efficiency_expected)
+    if args.warm_start_policy:
+        metadata["policy_transfer_parent_sha256"] = parent_sha
+    elif not expanded_legacy and old_meta.get("policy_transfer_parent_sha256"):
+        metadata["policy_transfer_parent_sha256"] = old_meta["policy_transfer_parent_sha256"]
     if route_efficiency_expected:
         metadata["reward_revision_parent_sha256"] = str(
             reward_revision_parent_sha256
@@ -2564,6 +2623,7 @@ def main() -> None:
                 "train_steps": int(agent.train_steps),
                 "explore_offset": int(agent.explore_offset),
                 "stagec_v2": metadata,
+                "stream_groups": list(stream_groups),
             },
             int(agent.train_steps),
         )
@@ -2634,11 +2694,15 @@ def main() -> None:
     ingestor = UniformChunkIngestor(
         replay,
         collector_envs=args.collector_envs,
+        expected_contract=metadata,
         capture_groups=_elite_capture_groups(
             stream_groups, enabled=elite_replay_enabled
         ),
     )
     elite_contract = {
+        "physics_contract": PHYSICS_CONTRACT,
+        "stage_d_ferry": bool(args.stage_d_ferry),
+        "intake_during_return": bool(args.intake_during_return),
         "schema_version": SCHEMA_VERSION,
         "prefix_sha256": prefix_sha256,
         "action_policy": ACTION_POLICY,
@@ -2699,6 +2763,7 @@ def main() -> None:
             pool: ReplayRing(
                 elite_pool_capacities[pool],
                 seed=args.seed + 10_991 + 13 * index,
+                ferry_eligible=pool != "return",
                 **ring_kwargs,
             )
             for index, pool in enumerate(ELITE_POOLS)
@@ -2795,6 +2860,7 @@ def main() -> None:
                             min(elite_pool_capacities[pool], seedmine_rows[pool]),
                         ),
                         seed=args.seed + 12_991 + 13 * index,
+                        ferry_eligible=pool != "return",
                         **ring_kwargs,
                     )
                     for index, pool in enumerate(ELITE_POOLS)
@@ -2881,13 +2947,21 @@ def main() -> None:
     metrics_path = args.out / "metrics.jsonl"
 
     while time.time() < deadline:
-        chunks = D.drain_chunks(args.root, args.num_collectors, consumed)
+        chunks = D.drain_chunks(
+            args.root, args.num_collectors, consumed, field_keys=(*D.FIELD_KEYS, CONTRACT_FIELD)
+        )
         new_tx = 0
         for chunk in chunks:
             result = ingestor.ingest(chunk)
             new_tx += int(result["added"])
             rejected += int(result["rejected"])
             restarts_seen += int(bool(result["restart_boundary"]))
+            if result["invalid_chunk"]:
+                print(
+                    f"V2_CHUNK_REJECT collector={chunk.collector_id} seq={chunk.seq} "
+                    f"errors={result['schema_errors']}", flush=True,
+                )
+                continue
             for captured in result.get("completed_episodes", ()):
                 try:
                     archived = _archive_elite_episode(
@@ -2965,7 +3039,6 @@ def main() -> None:
                 batch = replay.sample_grouped(int(args.batch_size) - elite_rows_last)
                 if elite_batch is not None:
                     batch = _concat_batches([batch, elite_batch], elite_rng)
-                    elite_updates += 1
                 # Warm-up and interleaved critic steps now use the exact Stage-C
                 # legal-action transform and exclude FIRST rows.  The previous
                 # update_finetune warm-up bootstrapped from illegal raw actions
@@ -3018,11 +3091,15 @@ def main() -> None:
                     time.sleep(0.1)
                     break
                 train_metric_interval.append(dict(train_metrics))
-                if actor_due and int(train_metrics.get("actor_rows", 0)) > 0:
-                    actor_updates += 1
-                run_updates += 1
                 tick_updates += 1
                 update_debt -= 1.0
+                # A rejected numerical update spends this attempt, but cannot
+                # advance schedules, checkpoint names or consolidation quotas.
+                if not train_metrics["critic_applied"]:
+                    continue
+                actor_updates += int(train_metrics["actor_applied"])
+                elite_updates += int(elite_batch is not None)
+                run_updates += 1
                 if (
                     not bool(args.freeze_collector_weights)
                     and run_updates % int(args.weight_publish_updates) == 0
@@ -3038,7 +3115,8 @@ def main() -> None:
             actor_interval_summary = _summarize_actor_interval_metrics(
                 train_metric_interval
             )
-            recent = episodes[-80:]
+            recent_raw = episodes[-80:]
+            recent = [ep for ep in recent_raw if ep.get("terminal_reason") != "unhealthy"]
             by_mode: dict[str, dict] = {}
             # BUGFIX 2026-07-25: "bank" was missing, so the time-sliced
             # blackout curriculum was invisible in by_mode summaries and on the
@@ -3119,6 +3197,7 @@ def main() -> None:
                     for tier, ring in seedmine_warmup_replays.items()
                 },
                 "episodes": len(episodes),
+                "recent_unhealthy": len(recent_raw) - len(recent),
                 "recent_full_score_mean": (
                     round(float(np.mean([ep.get("scored", 0) for ep in recent_full])), 2)
                     if recent_full
@@ -3334,7 +3413,8 @@ def main() -> None:
                 ),
                 "by_mode": by_mode,
                 "sample_group_counts": replay.last_group_counts,
-                **{key: round(float(value), 5) for key, value in train_metrics.items()},
+                **{key: round(float(value), 5) if np.isfinite(value) else None
+                   for key, value in train_metrics.items()},
                 "actor_rows": int(train_metrics.get("actor_rows", 0)),
                 "critic_rows": int(train_metrics.get("critic_rows", 0)),
                 "actor_update_interval": int(args.actor_update_interval),

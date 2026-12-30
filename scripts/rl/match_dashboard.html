@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>FRC · Training monitor</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/dashboard.css">
+<script src="/dashboard.js" defer></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg width="35" height="29" viewBox="0 0 35 29" fill="currentColor" aria-hidden="true"><path d="M0 27 11 2h22l-3 7H16L8 27zm12 0 6-14h11l-3 7h-4l-3 7z"/></svg><b>FRC</b><span>Training monitor</span></div>
+  <nav class="modeSwitch" id="runs" aria-label="Training run" hidden><a href="/" aria-current="page">Solo</a><a href="/team">Alliance</a></nav>
+  <div class="sync"><span id="state" class="state">Connecting</span><time id="stamp"></time>
+  <button id="freeze" title="Pause dashboard updates only" aria-pressed="false"><svg viewBox="0 0 20 20"><path d="M6 4v12M14 4v12"/></svg><span>Pause view</span></button></div>
+</div></header>
+<main class="wrap">
+  <section class="run" aria-label="Training progress">
+    <div><div class="title"><h1>Batch <span id="batch">—</span></h1><span class="tag" id="mode">PPO</span></div>
+      <div id="context" class="sub">Waiting for the trainer</div></div>
+    <div class="clock"><div><span>Match clock</span><b id="elapsed">0:00</b><span> / 2:40</span></div><progress id="clock" max="1599" value="0"></progress></div>
+    <div class="meta"><div><span>PPO updates</span><strong id="updates">—</strong></div><div><span>Sim speed</span><strong id="speed">—</strong></div><div><span>Reference</span><strong id="base">—</strong></div></div>
+  </section>
+  <div role="status" id="notice" hidden></div>
+  <section class="fields" aria-label="Live field maps" id="liveFields"></section>
+  <div class="key"><div><span><i class="ball"></i>FUEL</span><span><svg viewBox="0 0 16 16"><path fill="currentColor" d="m3 2 12 6-12 6 2-6z"/></svg>Robot</span><span><i class="trail"></i>4s trail</span></div><span id="fresh">Scores update every 2 seconds of match time</span></div>
+  <section class="analytics">
+    <article class="panel chart">
+      <div class="panelhead"><h2>Training scores</h2>
+        <select aria-label="Training score range" id="scope">
+          <option value="v5">All V5 batches</option>
+          <option value="5">Last 5 V5 batches</option>
+          <option value="all">All neural training</option>
+        </select>
+      </div>
+      <div class="totals" id="totals"></div>
+      <div class="legend" id="legend">
+        <button data-set="official" aria-pressed="true"><i></i>Official</button>
+        <button data-set="random" aria-pressed="true"><i></i>Randomized</button>
+        <button data-set="mean" aria-pressed="true"><i></i>Mean</button>
+      </div>
+      <div class="plot" id="plot"><svg id="graph" role="img" aria-label="Verified FUEL by completed training batch"></svg><div id="tip" hidden></div></div>
+      <div class="caption">FUEL per match · Completed training batches only</div>
+    </article>
+    <article class="panel records">
+      <div class="tabs"><button id="tabHistory" aria-pressed="true">Batch history</button><button id="tabEval" aria-pressed="false">Checkpoint tests</button></div>
+      <div id="history"><div class="scroll" id="batchList"></div><div class="caption">Select a batch to replay both routes</div></div>
+      <div id="tests" hidden><div id="checkpoints" class="scroll"></div><div class="caption">Exploration off · Compare complete sets within each block</div></div>
+    </article>
+  </section>
+  <footer><span id="health"></span><span id="block"></span></footer>
+</main>
+<template id="field">
+  <article class="panel field">
+    <div class="fieldhead"><h2><i></i><span class="layout"></span></h2><span class="phase"></span></div>
+    <div class="pitch">
+      <div class="stats"><div class="primary"><strong class="score">—</strong><span>FUEL scored</span></div>
+        <div><span>On board</span><b class="load">—</b></div>
+        <div><span>Shots</span><b class="shots">—</b></div>
+      </div>
+      <div class="map"><canvas></canvas><div class="overlay">Waiting for position data</div></div>
+    </div>
+  </article>
+</template>
+<dialog id="replay" aria-labelledby="replayTitle">
+  <div class="panelhead"><div><h2 id="replayTitle"></h2><div id="replayInfo" class="sub"></div></div><button id="close" aria-label="Close replay"><svg viewBox="0 0 20 20"><path d="M4 4 16 16M4 16 16 4"/></svg></button></div>
+  <div class="fields" id="replayFields"></div>
+  <div id="controls">
+    <button id="play">Play</button><span id="position"></span>
+    <input type="range" id="seek" min="0" max="1599" step="1" value="1599" aria-label="Replay match time">
+    <select id="rate" aria-label="Replay speed"><option>1×</option><option>2×</option><option selected>4×</option><option>8×</option></select>
+  </div>
+  <div id="breakdown"></div>
+  <p class="caption">Recorded routes and scores · FUEL positions are available only on the live maps</p>
+</dialog>
+</body>
+</html>

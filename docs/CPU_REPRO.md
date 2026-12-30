@@ -1,13 +1,12 @@
 # CPU-only verification
 
 Everything on this page runs with Python 3.11 and the repository's CPU test
-dependencies—no NVIDIA Isaac Sim, CUDA, or GPU. It covers (1) the CPU
-regression suite and (2) a consistency check of the published per-episode
-evaluation statistics.
+dependencies. You can run the regression suite, recalculate the Stage A
+statistics and verify both Stage E recordings without a GPU or Isaac Sim.
 
 ## Why Isaac Sim is required for training and evaluation
 
-The full physics environment (`run_sim.py` and the Stage A-D curriculum) is
+The full physics environment (`run_sim.py` and the Stage A–E curricula) is
 built on NVIDIA Isaac Sim 5.1 / Omniverse Kit. This project's published
 training and evaluation workflow:
 
@@ -28,11 +27,13 @@ consistent.
 The same suite runs in CI (.github/workflows/cpu-tests.yml).
 
     python3 -m venv .venv
+    .venv/bin/pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cpu
     .venv/bin/pip install -e ".[test]"
+    .venv/bin/python scripts/rl/verify_stage_e.py
     .venv/bin/python -m pytest -q
 
-The exact pass/skip count can vary when optional packages such as PyTorch or
-OpenCV, or frozen local artifacts, are present. The GitHub Actions badge and
+The exact pass/skip count can vary when optional packages such as OpenCV
+or frozen local artifacts are present. The GitHub Actions badge and
 workflow log show the current Linux reference result. A skip is expected only
 when its test declares the optional dependency or artifact explicitly.
 
@@ -55,6 +56,14 @@ headers are rounded to two decimals. Verified values are:
 | checkpoint | 16.50 +/- 2.59 | 31.65 +/- 28.57 | 1.17 | 21 |
 | random | 4.83 +/- 5.23 | 5.23 +/- 7.83 | 0.00 | 12 |
 | zero | 0.00 +/- 0.00 | 0.00 +/- 0.00 | 0.00 | 0 |
+
+## 3. Stage E match verification
+
+Run `python scripts/rl/verify_stage_e.py` from the repository root. It checks
+the two included MP4 files against their hashes, reconstructs the alliance
+score from timestamped HUB events and reconciles all six solo volleys with
+the time series. To reproject a four-camera sample or check the frozen
+networks, follow the [Stage E guide](STAGE_E.md#verify-the-recordings).
 
 ## Notes for contributors
 

@@ -31,7 +31,13 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install CPU test dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e ".[test]"
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e ".[test]"
+
+      - name: Verify the published Stage E score ledgers
+        run: python scripts/rl/verify_stage_e.py
 
       - name: Run CPU regression suite
         run: python -m pytest -q

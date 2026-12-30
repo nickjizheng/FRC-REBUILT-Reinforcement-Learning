@@ -1,0 +1,55 @@
+{
+  "seed": 10346,
+  "index": 229,
+  "robots": 3,
+  "cameras_per_robot": 4,
+  "layout": "official",
+  "fuel": 504,
+  "opponents": 0,
+  "elapsed_s": 160,
+  "pause_s": 3,
+  "capture_hz": 10,
+  "score": 729,
+  "auto": 199,
+  "teleop": 530,
+  "per_robot": [
+    246,
+    241,
+    242
+  ],
+  "archive": "seed_10346_qnje7wps.npy",
+  "source_sha256": "d9b391e098bd9023c0eea462f0a628c355e07225f683731157f7b302d3415b45",
+  "model": "harvestfast",
+  "recording": "replay_729.csv",
+  "control": "auto_then_team",
+  "video": {
+    "source_samples": 1630,
+    "frames": 4890,
+    "fps": 30,
+    "seconds": 163.0,
+    "video_size": [
+      1920,
+      1080
+    ],
+    "score_mismatches": 0
+  },
+  "assets": {
+    "FRC-729-1080p30.mp4": {
+      "sha256": "73958de1fe80805462993d180a1a63e6beda9a6ad0a998dd3ef30a8811545412",
+      "bytes": 224840819
+    },
+    "stage-e-729-replay.zip": {
+      "sha256": "6b3d936ea0b3afb25d3e8f1be309ad68a02d4d23282e9437cf89fd9b2052a90d",
+      "bytes": 7168037
+    },
+    "stage-e-models.npz": {
+      "sha256": "37ac2e59da22f7f06e7c28185ce8535b5eea370527df7988c321191346caae2d",
+      "bytes": 31996840
+    },
+    "stage-e-rgbd.zip": {
+      "sha256": "dc1c0b5eff8488544833c9d417e9cae233ac819cb1c58cf6eb02f3ee6ff7bd37",
+      "bytes": 2811640
+    }
+  },
+  "web_sha256": "6cbc05890d1d03ff9edf9341c0e61e493d01a4e558ffaf010989b12248326b18"
+}

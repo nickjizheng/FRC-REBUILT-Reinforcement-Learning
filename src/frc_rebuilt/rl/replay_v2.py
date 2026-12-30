@@ -14,6 +14,7 @@ frequently while the learner/replay process remains alive.
 """
 from __future__ import annotations
 
+import json
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -32,6 +33,11 @@ DEFAULT_STAGE_C_STREAM_GROUPS = (
     "return",
     "return",
 )
+
+
+def ferry_eligible(group: str) -> bool:
+    """Match the homogeneous Stage D lanes in run_stagec_v2_cycle3_efficiency.sh."""
+    return group in ("full", "bank", "opener", "live", "postdump")
 
 
 @dataclass(frozen=True)
@@ -123,6 +129,8 @@ class GroupedPerEnvReplay:
             seed=seed,
             **ring_kwargs,
         )
+        for group, ring in zip(groups, self.replay.rings):
+            ring.ferry_eligible = ferry_eligible(group)
         self.rng = np.random.default_rng(seed + 104_729)
         self.last_group_counts: dict[str, int] = {}
         self.last_ring_counts: tuple[int, ...] = (0,) * len(groups)
@@ -225,6 +233,20 @@ class GroupedPerEnvReplay:
 
 
 _UNIFORM_FIELDS = ("obs", "proprio", "privileged", "action", "reward", "done")
+CONTRACT_FIELD = "v2_contract"
+
+
+def replay_contract_tag(metadata: Mapping[str, Any]) -> np.ndarray:
+    """Stamp every chunk, even those without a terminal record, with its source."""
+    contract = {
+        key: metadata.get(key)
+        for key in (
+            "physics_contract", "camera_rig_revision", "template_sha256",
+            "prefix_sha256", "action_policy", "stage_d_ferry",
+            "intake_during_return", "reward_revision",
+        )
+    }
+    return np.frombuffer(json.dumps(contract, sort_keys=True).encode("utf-8"), np.uint8)
 
 
 class UniformChunkIngestor:
@@ -244,6 +266,7 @@ class UniformChunkIngestor:
         collector_envs: int,
         *,
         capture_groups: Sequence[str] = (),
+        expected_contract: Mapping[str, Any] | None = None,
     ):
         self.replay = replay
         self.collector_envs = int(collector_envs)
@@ -252,6 +275,9 @@ class UniformChunkIngestor:
         if not hasattr(replay, "rings") or not replay.rings:
             raise ValueError("replay must expose at least one trajectory ring")
         self._last_seq: dict[int, int] = {}
+        self._expected_tag = (
+            replay_contract_tag(expected_contract) if expected_contract is not None else None
+        )
         requested = frozenset(str(group) for group in capture_groups)
         stream_groups = tuple(getattr(replay, "stream_groups", ()))
         if requested and len(stream_groups) != len(replay.rings):
@@ -358,6 +384,14 @@ class UniformChunkIngestor:
 
     def _schema_errors(self, arrays: Mapping[str, np.ndarray]) -> list[str]:
         errors: list[str] = []
+        if self._expected_tag is not None:
+            tag = arrays.get(CONTRACT_FIELD)
+            if (
+                not isinstance(tag, np.ndarray)
+                or tag.dtype != np.uint8
+                or not np.array_equal(tag, self._expected_tag)
+            ):
+                return ["missing or incompatible v2 replay contract"]
         missing = [key for key in _UNIFORM_FIELDS if key not in arrays]
         if missing:
             return [f"missing fields: {', '.join(missing)}"]
@@ -424,7 +458,11 @@ class UniformChunkIngestor:
             # A sequence rewind is a collector restart whose first chunk begins
             # at a fresh environment reset.  A forward gap lost part of the
             # current episode, which must stay ineligible until its next done.
-            self._close_owned(collector_id, tainted=bool(seq > int(last)))
+            self._close_owned(collector_id, tainted=seq != 0)
+        elif last is None and seq != 0 and self.capture_groups:
+            # A learner joining an existing stream may see only the tail of
+            # an episode. Keep valid replay rows but never certify it as elite.
+            self._close_owned(collector_id, tainted=True)
         self._last_seq[collector_id] = seq
 
         arrays = chunk.arrays
@@ -456,11 +494,19 @@ class UniformChunkIngestor:
         added = rejected = 0
         for env in range(envs):
             stream = collector_id * self.collector_envs + env
+            queue = terminal_stats.get(env)
+            if queue and len(queue) != int(np.count_nonzero(arrays["done"][env] == 1)):
+                # There is no reliable way to match a partial list to terminals.
+                queue = None
             for step in range(steps):
+                terminal = bool(arrays["done"][env, step] == 1)
+                # Consume metadata even if the action or reward on this
+                # terminal is corrupt. Otherwise every later record shifts.
+                stats = queue.popleft() if terminal and queue else None
                 if not self._row_is_valid(arrays, env, step):
                     rejected += 1
                     self.replay.mark_boundary(stream)
-                    self._clear_capture(stream, tainted=True)
+                    self._clear_capture(stream, tainted=not terminal)
                     continue
                 self.replay.add(
                     stream,
@@ -473,9 +519,7 @@ class UniformChunkIngestor:
                 )
                 self._capture_row(stream, arrays, env, step)
                 added += 1
-                if bool(arrays["done"][env, step]) and self._captures_stream(stream):
-                    queue = terminal_stats.get(env)
-                    stats = queue.popleft() if queue else None
+                if terminal and self._captures_stream(stream):
                     if stream in self._capture_tainted:
                         self._clear_capture(stream)
                     else:
@@ -496,6 +540,9 @@ class UniformChunkIngestor:
 
 
 __all__ = [
+    "ferry_eligible",
+    "CONTRACT_FIELD",
+    "replay_contract_tag",
     "CapturedEpisode",
     "DEFAULT_STAGE_C_STREAM_GROUPS",
     "GroupedPerEnvReplay",

@@ -118,7 +118,7 @@ def main() -> None:
         n = args.num_envs
 
         env = VecCompetitionEnv(VecEnvCfg(
-            num_envs=n, template_usd=str(PROJECT_ROOT / "assets/rl/env_template_200.usd"),
+            num_envs=n, template_usd=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"),
             cameras=True, episode_len_s=90.0, preload_prob=0.0, seed=args.seed,
             spawn_under_trench=True, lock_storage_extended=False, collect_reward_weight=0.3,
             empty_own_court_penalty=0.0,

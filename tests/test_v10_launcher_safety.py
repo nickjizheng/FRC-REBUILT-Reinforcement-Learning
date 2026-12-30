@@ -44,7 +44,8 @@ def test_learner_publishes_validated_resume_once_but_not_guarded_candidates():
 
 def test_camera_contract_is_fail_closed_and_wired_to_every_process():
     text = BASE.read_text(encoding="utf-8")
-    assert 'CAMERA_RIG_REVISION=${STAGEC_V2_CAMERA_RIG_REVISION:-unversioned_front_center}' in text
+    assert 'CAMERA_RIG_REVISION=${STAGEC_V2_CAMERA_RIG_REVISION:-roller_clearance_v1}' in text
+    assert 'CAMERA_RIG_PARENT_REVISION=${STAGEC_V2_CAMERA_RIG_PARENT_REVISION:-unversioned_front_center}' in text
     assert 'TEMPLATE_SHA256=$(sha256sum "$TEMPLATE"' in text
     assert 'CODE_CAMERA_RIG_REVISION=$(PYTHONPATH="$CODE_ROOT/src"' in text
     assert text.count('--camera-rig-revision "$CAMERA_RIG_REVISION"') == 2

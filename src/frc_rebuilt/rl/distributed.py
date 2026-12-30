@@ -35,19 +35,11 @@ from typing import Any
 
 import numpy as np
 
+from frc_rebuilt.rl.camera import to_policy_frames
+
 CHUNK_PREFIX = "chunk_"
 WEIGHTS_PREFIX = "weights_"
 DEFAULT_ROOT = "/dev/shm/frc_dist"
-
-
-# --------------------------------------------------------------------------- #
-# policy-frame packing (shared by collector + learner so they never disagree)
-# --------------------------------------------------------------------------- #
-def to_policy_frames(rgb: np.ndarray) -> np.ndarray:
-    """(N, C_cam, 360, 640, 3) uint8 -> (N, 9, 90, 160) uint8 (4x downsample)."""
-    small = rgb[:, :, ::4, ::4, :]
-    n, cams, h, w, c = small.shape
-    return small.transpose(0, 1, 4, 2, 3).reshape(n, cams * c, h, w).copy()
 
 
 # --------------------------------------------------------------------------- #

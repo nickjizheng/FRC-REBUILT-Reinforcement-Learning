@@ -1,6 +1,7 @@
 # Experiment results
 
-Snapshot: 2026-08-06.
+The [Stage E guide](STAGE_E.md) covers the 504-FUEL environment and both full matches.
+The Stage A–D snapshot below dates to August 6, 2026.
 
 The complete Stage A-D analysis is in the
 [technical experiment report](TECHNICAL_REPORT.md). The sanitized source data

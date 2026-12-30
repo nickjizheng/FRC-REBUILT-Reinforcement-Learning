@@ -65,3 +65,15 @@ docs/STAGE*.md
 Thumbs.db
 .DS_Store
 .vscode/
+
+# Curated Stage E assets only. Training captures and model exports live outside Git.
+!docs/STAGE_E.md
+!docs/media/stage-e/
+!docs/media/stage-e/FRC-729.mp4
+!docs/media/stage-e/FRC-282-telemetry.mp4
+!docs/media/stage-e/perception.png
+!docs/media/stage-e/scoring.png
+/stage-e-models.npz
+/stage-e-729-replay.zip
+/stage-e-rgbd.zip
+/artifacts/stage-e/

@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from functools import lru_cache
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,11 @@ from frc_rebuilt.robot_model import (
     solve_shot_geometry,
     wrap_angle,
 )
-from frc_rebuilt.rules import ALLIANCE_SHIFT_PHASES, hub_active_at, phase_at
+from frc_rebuilt.official_field import active_cache
+from frc_rebuilt.rollers import PHYSICS_HZ
+from frc_rebuilt.rules import (
+    ALLIANCE_SHIFT_PHASES, FUEL_MASS_NOMINAL_KG, FUEL_RADIUS_M, hub_active_at, phase_at,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FIELD_COLLIDERS = PROJECT_ROOT / "assets" / "fresh_frc" / "field" / "colliders.json"
@@ -62,11 +67,11 @@ VERTICAL_TOL = 0.025
 # Conservative shot dispersion used until a PhysX calibration is available.
 ANALYTIC_UNCERTAINTY_M = 0.05
 # FRC FUEL physics constants (isaac_scene.build_fuel / _physics_material).
-BALL_MASS_KG = 0.08
-BALL_RESTITUTION = 0.5
-BALL_RADIUS_M = 0.076
-PHYSICS_DT = 0.004
-ISAAC_VERSION = "5.1.0.0"
+BALL_MASS_KG = FUEL_MASS_NOMINAL_KG
+BALL_RESTITUTION = 0.08
+BALL_RADIUS_M = FUEL_RADIUS_M
+PHYSICS_DT = 1 / PHYSICS_HZ
+ISAAC_VERSION = "5.1.0"
 
 
 # --------------------------------------------------------------------------- #
@@ -153,13 +158,19 @@ class CalibrationKey:
     isaac_version: str
 
 
-def _sha16(path: Path) -> str:
+@lru_cache(maxsize=8)
+def _file_digest(path: Path, mtime_ns: int, size: int) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def _sha16(path: Path) -> str:
+    stat = path.stat()
+    return _file_digest(path, stat.st_mtime_ns, stat.st_size)
 
 
 def current_calibration_key() -> CalibrationKey:
     return CalibrationKey(
-        field_hash=_sha16(FIELD_COLLIDERS),
+        field_hash=_sha16(active_cache() or FIELD_COLLIDERS),
         robot_hash=_sha16(SPEC_PATH),
         ball_mass_kg=BALL_MASS_KG,
         ball_restitution=BALL_RESTITUTION,

@@ -1,53 +1,73 @@
 # FRC REBUILT Reinforcement Learning
 
 [![CPU regression tests](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/actions/workflows/cpu-tests.yml/badge.svg)](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/actions/workflows/cpu-tests.yml)
+[![Stage E release](https://img.shields.io/badge/Stage_E-v1.1.0-147e82)](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/tag/v1.1.0)
+[![Isaac Sim 5.1](https://img.shields.io/badge/Isaac_Sim-5.1-426725)](docs/FIELD.md)
 
-After the 2026 New York Regional, I wondered whether the human driver could be
-replaced by a policy that learned from experience rather than scripted
-autonomous paths. No full REBUILT learning environment existed for the problem
-I wanted to study, so I built one.
+After the 2026 New York Regional, I wanted to see how much of driving an FRC
+robot a policy could learn from experience. I built a field in NVIDIA Isaac Sim,
+trained a robot to find and score FUEL, then put three robots on the same field
+to see how they would share it.
 
-I developed an end-to-end reinforcement-learning project that teaches a
-simulated competition robot to play the FRC REBUILT game autonomously. I
-reconstructed the field and a detailed robot in NVIDIA Isaac Sim, including
-realistic mechanisms, scoring rules, match timing, and 456 individually
-simulated game pieces, then built a camera-based learning system that progressed
-through four increasingly difficult training stages to full 160-second matches.
-Beyond training the model across multiple GPUs, I created rigorous evaluation
-and checkpoint-selection procedures, analyzed failures, documented experimental
-results, and produced a verified score-201 match video with real-time telemetry
-and multiple camera views. This project taught me that ambitious engineering is
-not just about achieving one impressive result—it requires patience,
-reproducibility, honest reporting, and the willingness to repeatedly diagnose
-and improve an interconnected system.
+## Stage E · Full matches
 
-The highest recorded Stage-D full-match rollout scored **218 FUEL** in 160
-seconds. 
+| Three robots · 729 FUEL | Single robot · 282 FUEL |
+|:---:|:---:|
+| [![Three robots shoot together at the blue HUB. Open the full alliance match.](docs/media/stage-e/volley.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-729.mp4) | [![Original solo route, hopper count and score. Open the full telemetry replay.](docs/media/stage-e/solo.webp)](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4) |
+| **[Full match · 2:43](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-729.mp4)** · [1080p MP4](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-729-1080p30.mp4) | **[Original telemetry · 2:40](https://raw.githubusercontent.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/main/docs/media/stage-e/FRC-282-telemetry.mp4)** · [3D route rerun](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/FRC-282-route-rerun.mp4) |
+| 199 in AUTO + 530 in TELEOP | 282 scores from 294 shots across six trips |
+
+These are the highest recorded scores in the unopposed Stage E simulations.
+The alliance video uses the original robot and FUEL trajectories. The solo
+log preserved the full route and counters, but only the last four seconds of
+individual FUEL positions. The separate 3D rerun uses steering corrections
+and a feeder set to reproduce the original total.
+
+**[Read the method](docs/STAGE_E.md)** · **[Download the models and recordings](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/tag/v1.1.0)** · **[Verify both scores](docs/STAGE_E.md#verify-the-recordings)**
+
+## What the robot sees
+
+Each robot combines four synchronized color and depth cameras into an
+8 × 8 m map. As it turns, it shifts and rotates its memory to keep a pile of
+FUEL in the same place on the field. A visibility mask distinguishes bare
+carpet from places the cameras cannot see.
+
+[![Four camera views and the fused bird’s-eye map for robot 1 at 25.2 seconds of match time.](docs/media/stage-e/perception.png)](docs/STAGE_E.md#four-cameras-one-local-map)
+
+The right camera sees both teammates. The grid shows only the visible
+surfaces reconstructed from depth. [Download this observation](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/download/v1.1.0/stage-e-rgbd.zip)
+to rebuild the map from the pixels and camera poses.
+
+## How the alliance plays
+
+- **AUTO** uses a planned 20-second opening. The two outside robots take the
+  TRENCHES while the center robot crosses a BUMP. The same 504 FUEL stay in
+  play through the three-second pause.
+- **TELEOP** runs a shared policy trained with proximal policy optimization
+  (PPO). Each robot keeps its own spatial memory. The team policy adjusts
+  steering and decides when to leave a pile, ferry FUEL or receive a pass.
+- **Mechanisms and scoring** use rule-based aiming, feeder timing and traffic
+  guards. PhysX resolves contacts. HUB sensor events determine the count,
+  and scored FUEL can return to the field.
+
+[![Cumulative HUB entries for the full match, including a 181 FUEL burst early in the second shift.](docs/media/stage-e/scoring.png)](docs/STAGE_E.md#the-alliance-match)
+
+Between **1:00.6** and **1:04.7**, the alliance scores 181 FUEL, taking the
+total from 199 to 380. The [10 Hz score trace](results/stage_e/replay_729.csv) shows how each
+robot contributes to that burst.
+
+## Earlier work · Stages A–D
+
+The first system used three RGB cameras and a DrQ-v2 learner. It progressed
+from collecting one pile to playing a full match on a 456-FUEL field.
+Its single-robot high was **218 FUEL** under that earlier setup.
+
+[Technical report](docs/TECHNICAL_REPORT.md) · [Experiment results](docs/EXPERIMENT_RESULTS.md) · [Checkpoint manifest](models/SELECTED_MODELS.tsv)
+
+<details>
+<summary><strong>Watch the early demos and inspect the Stage A–D evaluation data</strong></summary>
 
 ![FRC REBUILT field and competition robot running in NVIDIA Isaac Sim](docs/images/rebuilt-isaac-sim.jpg)
-
-> **[Read the complete Stage A-D technical report](docs/TECHNICAL_REPORT.md)**
-> for the experimental contracts, fixed-checkpoint comparisons, limitations,
-> and artifact provenance behind the headline results. Exact selected model
-> identities are recorded in **[the checkpoint manifest](models/SELECTED_MODELS.tsv)**.
-
-The project models the field, match clock, HUB activation schedule, 456 FUEL,
-robot mechanisms, legal scoring, and randomized HUB returns. Policies act from
-three chassis-mounted cameras while the simulator retains privileged state only
-for training critics, diagnostics, and evaluation.
-
-## Project status
-
-| Status | Evidence |
-|---|---|
-| Software-validated | Physics scene, robot mechanisms, camera observations, distributed DrQ-v2 training, deterministic evaluation, and immutable checkpoint promotion. |
-| Measured | Stage-A and Stage-C episode rows, plus Stage-D paired aggregates, checkpoint hashes, caveats, and generated figures, are published. |
-| Evidence gap | Stage B currently has a resume/training smoke test but no fixed checkpoint evaluation. Independent learner-seed replication is also still missing. |
-| Planned | Controlled ablations, broader vision robustness tests, and physical-robot transfer. No sim-to-real result is claimed yet. |
-
-See the [Stage A-D technical report](docs/TECHNICAL_REPORT.md), the concise
-[results index](docs/EXPERIMENT_RESULTS.md), and the
-[machine-readable A-D dataset](results/stage_abcd_experiment_results.json).
 
 <a id="demo"></a>
 ## Demo — Stage D
@@ -143,6 +163,8 @@ Additional figures: [Stage A diagnostic](docs/figures/stage-a-diagnostic.svg) ·
 [Stage D evaluation health](docs/figures/stage-d-health.svg) ·
 [Vectorized throughput](docs/figures/vectorized-throughput.svg)
 
+</details>
+
 ## What is included
 
 - A full-physics Isaac Sim field with both HUBS, BUMPS, TRENCHES, towers,
@@ -151,60 +173,41 @@ Additional figures: [Stage A diagnostic](docs/figures/stage-a-diagnostic.svg) ·
   compact/extended geometry, collision proxies, and calibrated shooting.
 - Interactive manual operation with intake, shooting, ferrying, emergency stop,
   and live intake/shooter/navigation camera views.
-- Vectorized environments and distributed GPU collectors for camera-based
-  DrQ-v2 training.
+- Camera-based PPO for spatial collection and alliance play, plus vectorized
+  environments and distributed GPU collectors for the earlier DrQ-v2 policy.
 - Full-match curricula, deterministic checkpoint evaluation, immutable
   checkpoint promotion, teacher-bank curation, and training dashboards.
 - CPU-focused regression tests for policy, replay, distributed transport,
   curriculum, checkpoint custody, evaluation, and safety contracts.
 
-## Architecture
-
-```text
-REBUILT field assets and official FRC rules
-        |
-        +-- Isaac field, PhysX FUEL, HUB routing, and match timing
-        |
-        +-- competition robot controller and three onboard cameras
-                |
-                +-- interactive simulator
-                |
-                +-- vectorized full-physics environments
-                        |
-                        +-- distributed collectors
-                        +-- DrQ-v2 learner
-                        +-- deterministic evaluation and promotion
-```
-
-The actor receives camera observations and the public robot state. Training may
-use an asymmetric critic, but evaluation always runs the policy under the
-deterministic full-physics contract.
-
 ## Quick start
 
-Development prerequisites:
+Use the [Stage E guide](docs/STAGE_E.md#run-a-new-match) for the three-robot
+policy and the [field setup](docs/FIELD.md) to import FIRST’s welded layout.
+You can [verify the recordings](docs/STAGE_E.md#verify-the-recordings) on a CPU.
+
+### Manual simulator
+
+Local development prerequisites
 
 - Windows 11
 - NVIDIA Isaac Sim 5.1
 - Isaac Lab
 - Python 3.11 and a CUDA-enabled PyTorch build
 
-For CPU-only development (regression tests and published-statistics
-verification), no Isaac Sim or GPU is needed; see the [Verification](#verification)
-section.
-
-Launch the interactive simulator:
+After reviewing and accepting the NVIDIA license, run the simulator in the
+Isaac environment. The example uses the development machine’s Python path.
 
 ```powershell
 $env:OMNI_KIT_ACCEPT_EULA='YES'
-& C:\il\venv\Scripts\python.exe .\run_sim.py --max-fuel 456
+& C:\il\venv\Scripts\python.exe .\run_sim.py --max-fuel 504
 ```
 
 If you have compiled `tools/LaunchSimulator.cs` for the development machine
 layout, you can also double-click the resulting `LaunchSimulator.exe` from the
 repository root.
 
-Controls:
+### Controls
 
 - `W/S`: field-forward/back
 - `A/D`: field-left/right
@@ -217,20 +220,20 @@ Controls:
 
 ## Training and evaluation
 
-The main implementation lives in `src/frc_rebuilt/rl`, with launchers and
-operational tools in `scripts/rl`. The current full-speed Foundation workflow
-uses:
+The [Stage E guide](docs/STAGE_E.md#training-and-control) explains how the
+spatial policy, return navigator and team policy work together. Start with
+[spatial PPO](scripts/rl/train_spatial.py), [shared-field training](scripts/rl/train_team.py)
+or the [inference launcher](scripts/rl/stage_e.py).
 
-- one learner and distributed camera collectors;
-- full 160-second deterministic evaluation horizons;
-- critic-only warm-up followed by interval-controlled actor updates;
-- balanced teacher sampling across opener, live-period, and endgame windows;
-- exact checkpoint hashes and immutable promotion records.
+<details>
+<summary><strong>Earlier DrQ-v2 training and checkpoint workflow</strong></summary>
 
-Start with the server setup guide for Linux GPU training:
-[`README_SERVER.md`](README_SERVER.md).
+The earlier Foundation workflow uses one learner with distributed camera
+collectors, a critic warm-up, interval-controlled actor updates and balanced
+sampling from the opening, live play and endgame. It evaluates frozen
+checkpoints for 160 seconds and records their hashes.
 
-Useful entry points:
+See [server setup](README_SERVER.md) for Linux GPU training.
 
 ```bash
 # Train a local DrQ-v2 baseline
@@ -247,28 +250,19 @@ python scripts/rl/eval_checkpoint.py \
 python scripts/rl/training_dashboard.py
 ```
 
-Generated checkpoints, run captures, logs, and machine-specific recovery data
-are intentionally excluded from Git. They should be stored in dedicated local
-or remote experiment storage with their provenance records.
+</details>
 
 ## Verification
 
-CPU regression suite:
+Use Python 3.11 and the [CPU test dependencies](docs/CPU_REPRO.md).
 
 ```powershell
-& C:\il\venv\Scripts\python.exe -m pytest -q
+python scripts/rl/verify_stage_e.py
+python -m pytest -q
 ```
 
-> **CPU-only verification (no Isaac Sim required):** the regression suite runs
-> with Python 3.11 and the test dependencies on standard CPU machines. Optional
-> runtime packages and frozen local artifacts may change the number of skipped
-> tests; the badge at the top of this page reports the current Linux CI result.
-> Full Stage A-D training and evaluation uses NVIDIA Isaac Sim 5.1 and an
-> NVIDIA GPU; this project's simulator workflow does not run on macOS. See
-> [docs/CPU_REPRO.md](docs/CPU_REPRO.md) for details and the published Stage-A
-> evaluation-statistics consistency check.
-
-Isaac Sim validation tools:
+The test suite runs on a CPU. The optional simulator checks below require
+Isaac Sim 5.1 and an NVIDIA GPU.
 
 ```powershell
 & C:\il\venv\Scripts\python.exe tools\validate_competition_robot.py
@@ -287,7 +281,9 @@ Isaac Sim validation tools:
 | `tools/` | Asset, geometry, and simulator validation utilities |
 | `docs/` | Architecture, rules, audits, and runbooks |
 | `assets/` | Runtime field and robot assets |
-| `results/` | Sanitized, machine-readable experiment summaries |
+| `examples/stage_e/` | Opening route and deployment settings |
+| `results/stage_e/` | Score events, time series and model provenance |
+| `results/` | Sanitized experiment summaries |
 
 ## License and third-party material
 

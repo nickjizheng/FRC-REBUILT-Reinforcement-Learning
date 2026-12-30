@@ -3,16 +3,16 @@
 The environment provides:
 
 - N complete fields (robot + FUEL + hub) cloned from the exported USD template
-  onto one shared GPU PhysX scene (throughput is FUEL-count-bound; stages A-C
-  use small FUEL subsets and clear the 8 policy-tx/s gate with headroom).
+  onto one shared GPU PhysX scene. Measure performance on each template
+  with the camera-enabled smoke test.
 - The existing, well-tested single-robot stack (``CompetitionRobotController``,
   ``HubRouter``) runs per env behind thin adapters that translate between the
   batched views and the single-env numpy interface, shifting every world
   position by the env origin so all field math stays in field coordinates.
 - Actions are the frozen 7-D contract (``frc_rebuilt.rl.spec``); the policy
-  runs at 10 Hz (action repeat 6 over 60 Hz physics; controller cadence 30 Hz
+  runs at 10 Hz (24 substeps at 240 Hz; controller cadence 30 Hz
   exactly like the interactive GUI).
-- Observations: the 3-camera 640x360 rig (rendered once per policy step) plus
+- Observations: the 3-camera 640x360 rig (sampled once per policy step) plus
   a non-privileged proprio vector; a privileged vector is provided separately
   for the asymmetric critic (training-time only, never an actor input).
 - Reward: legal blue score under the match scoring rules (router-confirmed),
@@ -75,11 +75,15 @@ from typing import Any
 
 import numpy as np
 
+from frc_rebuilt.competition_robot import FERRY_HUB_BLOCK_Y_M
 from frc_rebuilt.rl.spec import CompetitionRLSpec, decode_policy_actions
+from frc_rebuilt.rl.camera import CameraFrameError, read_camera_batch, validate_camera_prim
+from frc_rebuilt.rl.custody import collect_custody, on_court_floor, score_custody
 from frc_rebuilt.rl.policy_v2 import RETURN_SKILL_PRELOAD
 from frc_rebuilt.rl import stage_d as _stage_d
 
-FUEL_RADIUS_M = 0.076
+from frc_rebuilt.rollers import PHYSICS_HZ, step_frame
+from frc_rebuilt.rules import FUEL_RADIUS_M
 
 
 class SimulationUnstable(RuntimeError):
@@ -107,6 +111,15 @@ def _effective_fire_mode(
 # --------------------------------------------------------------------------- #
 # configuration
 # --------------------------------------------------------------------------- #
+def configure_gpu_solver(context):
+    """Benchmark only. Keep CPU tensor readback for the robot controllers."""
+    # The 1,024 default overflowed at startup on eight full contact fields.
+    context.set_gpu_found_lost_aggregate_pairs_capacity(65536)
+    context.enable_ccd(False)
+    context.set_broadphase_type("GPU")
+    context.enable_gpu_dynamics(True)
+
+
 @dataclass
 class VecEnvCfg:
     num_envs: int = 2
@@ -115,6 +128,20 @@ class VecEnvCfg:
     episode_len_s: float = 20.0       # stage A: short acquisition episodes
     cameras: bool = True
     camera_names: tuple[str, ...] = ()  # default: rig baseline from the robot module
+    # Optional simulated depth observation. Requires a new policy branch
+    # to learn from it. The baseline actor still sees the original three views.
+    surround_observation: bool = False
+    spatial_only: bool = False  # Omit legacy RGB and privileged critic outputs.
+    defer_usd: bool = False  # Physics tensor reads remain live between camera frames.
+    gpu_solver: bool = False  # Experimental benchmark, disables scene CCD.
+    match_contacts: bool = False  # Local opt-in, preserve archived scenes.
+    fuel_skirt: bool = False  # v9 flexible guard and automatic intake retry.
+    pickup_clearance: bool = False  # v10 sustained back-out after failed pickup recovery.
+    large_hopper: bool = False  # v11 low deck, thin walls and extending net.
+    press_foam: bool = False  # v12 original robot plus calibrated foam.
+    fuel_core: bool = False  # v13 adds a deep-compression limit.
+    preserve_damping_ratio: bool = False  # v14 spring/damper sensitivity test.
+    roller_contact: bool = False  # v15 distinct rubber and FUEL materials.
     # stage A settings
     lock_storage_extended: bool = True
     # stage C: begin each episode compact and fully beneath the blue TRENCH (the
@@ -123,10 +150,12 @@ class VecEnvCfg:
     # with storage unlocked (lock_storage_extended=False) so the policy can
     # extend once it clears the 0.565 m trench opening.
     spawn_under_trench: bool = False
+    trench_start_jitter: bool = True  # Keep parallel fields from resetting in lockstep.
     sandbox_scoring: bool = True      # both hubs always eligible (stages A/B)
     spawn_xy_range: tuple[float, float, float, float] = (-2.4, 2.4, -1.8, 1.2)
     spawn_yaw_range_deg: tuple[float, float] = (-180.0, 180.0)
-    proprio_noise_std: float = 0.02
+    # Direct simulator localization. Set 0.02 for the old pose jitter.
+    proprio_noise_std: float = 0.0
     seed: int = 2026
     # reward weights (collect weight is annealed live by the trainer via
     # env.collect_weight; score weight stays fixed per the converged plan)
@@ -320,9 +349,7 @@ class VecEnvCfg:
     cycle_v2_outer_rail_min_scale: float = 0.0
     cycle_v2_outer_rail_escalation_steps: int = 0
     cycle_v2_outer_rail_max_multiplier: float = 1.0
-    # Repeat the unchanged 30 Hz intake/controller capture path within each
-    # control tick.  One preserves all historical environments; two is the
-    # opt-in fast-intake mechanics used by the new training branch.
+    # Accepted for old launchers. Repeated reads cannot accelerate physical rollers.
     cycle_v2_intake_substeps: int = 1
     # ---- Stage D: official 160 s match rules (opt-in; OFF = Stage C exact) ----
     # When stage_d is False every branch below is dead code and Stage C behavior
@@ -352,6 +379,9 @@ class VecEnvCfg:
     # masking would deadlock its baked dump timing and the episode would never
     # hand over to the suffix.
     stage_d_mask_ineligible_fire: bool = True
+    # Opt-in training interlock. Reserve the physical shot's flight time
+    # and cancel an already committed scoring volley at the feed deadline.
+    stage_d_score_deadline_guard: bool = False
     # Do not charge the SCORE-phase delay penalty while the hub is ineligible:
     # holding a full load at the hub waiting for reactivation is correct Stage D
     # play, not loafing.
@@ -529,6 +559,14 @@ class VecEnvCfg:
     # auto own-court intake running.  0 = historical solver behavior.
     stage_d_ferry_target_y: float = 0.0
     stage_d_ferry_lane_x: float = 0.0
+    # Disable the fixed COLLECT waypoint in every phase-aware stream.
+    # Only explicit collect drills randomize neutral FUEL at reset.
+    spatial_collection: bool = False
+    spatial_layout: str = "random"  # or left/right for matched evaluation
+    spatial_distractors: bool = False  # add a smaller competing patch to paired probes
+    sustained_collection: bool = False  # stay in COLLECT until the drill clock expires
+    balanced_collection_layouts: bool = False  # even slots official, odd randomized
+    match_ferry: bool = False  # held ferry control during full-length collection matches
 
 
 @dataclass
@@ -586,6 +624,10 @@ class EnvSlot:
     stage_d_first_inactive: Any = None
     stage_d_episode_seed: int = 0
     stage_d_masked_fires: int = 0
+    # Diagnostics only. Aggregate across the three motor polls per action.
+    match_ferry_fired_this_step: set[int] = field(default_factory=set)
+    match_ferry_landed_this_step: set[int] = field(default_factory=set)
+    match_scored_this_step: list[int] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -769,22 +811,107 @@ class EnvFuelAdapter:
 _TRENCH_CLEAR_MARGIN_M = 0.60  # body buffer so the full 0.74 m extended envelope clears the roof
 
 
+def _clear_spawn(positions: np.ndarray, x: float, y: float, yaw: float) -> np.ndarray:
+    """Restage only floor balls intersecting a curriculum robot at reset.
+
+    A neutral start inside the 408-ball grid otherwise shoots the chassis
+    into the air. Preserve body IDs, counts, reserve slots and both chutes.
+    """
+    c, s = math.cos(yaw), math.sin(yaw)
+
+    def overlaps(xy):
+        dx, dy = xy[:, 0] - x, xy[:, 1] - y
+        return ((np.abs(c * dx + s * dy) < .665)
+                & (np.abs(-s * dx + c * dy) < .525))
+
+    inside = np.flatnonzero(overlaps(positions) & (positions[:, 2] >= 0.)
+                           & (positions[:, 2] < .8))
+    if not inside.size:
+        return positions
+    result = positions.copy()
+    xx, yy = np.meshgrid(np.arange(-3.65, 3.66, .16), np.arange(-2.50, 2.51, .16))
+    candidates = np.column_stack((xx.ravel(), yy.ravel()))
+    candidates = candidates[~overlaps(candidates)]
+    # Nearest free sites first. Grid pitch also keeps replacements apart.
+    order = np.argsort(np.sum((candidates - [x, y]) ** 2, axis=1))
+    others = np.delete(positions, inside, axis=0)
+    others = others[(others[:, 2] >= 0.) & (others[:, 2] < .24), :2]
+    free = []
+    for block in np.array_split(order, 16):
+        d2 = np.sum((candidates[block, None] - others[None]) ** 2, axis=2)
+        free.extend(block[np.all(d2 >= .152 ** 2, axis=1)])
+        if len(free) >= len(inside):
+            break
+    if len(free) < len(inside):
+        raise ValueError("Insufficient free carpet for reset")
+    result[inside, :2] = candidates[free[:len(inside)]]
+    result[inside, 2] = FUEL_RADIUS_M + .002
+    return result
+
+
 def _under_trench_roof(controller) -> bool:
-    """True while the chassis is still beneath the blue trench roof, where the
-    0.74 m extended storage cannot clear the 0.565 m opening. The storage action
-    is untrained in stages A/B (locked), so its Stage-C output is arbitrary; this
-    mirrors the physical trench roof, which cannot be deployed under (audit)."""
+    """Interlock the tall mechanism under either end of all four TRENCHES."""
     from frc_rebuilt.competition_robot import (
+        BLUE_TRENCH_ALLIANCE_EDGE_Y_M,
         BLUE_TRENCH_NEUTRAL_EDGE_Y_M,
         BLUE_TRENCH_CLEAR_X_MIN_M,
         BLUE_TRENCH_CLEAR_X_MAX_M,
     )
     pos, _ = controller.chassis_pose()
-    x, y = float(pos[0]), float(pos[1])
+    x, y = abs(float(pos[0])), abs(float(pos[1]))
     return (
-        y <= BLUE_TRENCH_NEUTRAL_EDGE_Y_M + _TRENCH_CLEAR_MARGIN_M
-        and BLUE_TRENCH_CLEAR_X_MIN_M - 0.30 <= x <= BLUE_TRENCH_CLEAR_X_MAX_M + 0.30
+        -BLUE_TRENCH_NEUTRAL_EDGE_Y_M - _TRENCH_CLEAR_MARGIN_M
+        <= y <= -BLUE_TRENCH_ALLIANCE_EDGE_Y_M + _TRENCH_CLEAR_MARGIN_M
+        and BLUE_TRENCH_CLEAR_X_MIN_M - .30 <= x <= BLUE_TRENCH_CLEAR_X_MAX_M + .30
     )
+
+
+# Mid-match LIVE drills only. Alternate front/rear columns clear the lower
+# feed rollers, front intake, upper board and the swept volume of the lid.
+# In play, collisions alone determine how many balls the robot can carry.
+_LIVE_EXTRA_LOCAL = np.asarray([
+    (x, y, z)
+    for x, z in ((.073, .319), (.225, .335), (-.038, .427),
+                 (.114, .470), (-.038, .582), (.114, .626))
+    for y in (-.078, .078, -.234, .234)
+], dtype=np.float32)
+
+
+def _neutral_floor_ids(positions: np.ndarray) -> np.ndarray:
+    """Exclude both DEPOTS, OUTPOSTS and below-field reserves from drills."""
+    return np.flatnonzero((np.abs(positions[:, 1]) <= 2.775)
+                          & (np.abs(positions[:, 0]) <= 3.95)
+                          & (positions[:, 2] >= 0.) & (positions[:, 2] < .24))
+
+
+def _seed_stockpile(positions, count, x, y, rng):
+    """Seed the home carpet once per ID, clear of the BUMP and robot."""
+    if count <= 0:
+        return ()
+    pool = _neutral_floor_ids(positions)
+    ids = pool[np.argsort(-positions[pool, 1])[:count]]
+    # 0.30 m pitch leaves at least 0.18 m after jitter. Omit the center lane.
+    spots = [(sx, sy) for sy in np.arange(-4.95, -6.56, -.30)
+             for sx in np.arange(-3., 3.01, .30)
+             if abs(sx) > .85 and math.hypot(sx - x, sy - y) > 1.0]
+    if len(ids) != count or count > len(spots):
+        raise ValueError(f"Insufficient free carpet or neutral FUEL for {count} seed balls")
+    positions[ids, :2] = np.asarray(spots[:count]) + rng.uniform(-.06, .06, (count, 2))
+    positions[ids, 2] = FUEL_RADIUS_M + .002
+    return tuple(map(int, ids))
+
+
+def _space_neutral_drill(positions):
+    """Snap randomized drill balls to distinct clear carpet sites."""
+    ids = _neutral_floor_ids(positions)
+    xx, yy = np.meshgrid(np.arange(-3.75, 3.76, .16), np.arange(-2.46, 2.47, .16))
+    sites = np.column_stack((xx.ravel(), yy.ravel()))
+    if len(ids) > len(sites):
+        raise ValueError("Insufficient neutral carpet for drill")
+    for i in ids:
+        site = np.argmin(np.sum((sites - positions[i, :2]) ** 2, axis=1))
+        positions[i, :2] = sites[site]
+        sites[site] = np.inf
 
 
 # --------------------------------------------------------------------------- #
@@ -792,6 +919,8 @@ def _under_trench_roof(controller) -> bool:
 # --------------------------------------------------------------------------- #
 class VecCompetitionEnv:
     """N cloned full-physics fields with the real robot stack per env."""
+
+    shared_field = False
 
     def __init__(self, cfg: VecEnvCfg):
         self.cfg = cfg
@@ -810,6 +939,31 @@ class VecCompetitionEnv:
         """Fail fast on mixed legacy/v2 contracts before Isaac is constructed."""
 
         cfg = self.cfg
+        if cfg.spatial_only and not (cfg.cameras and cfg.surround_observation):
+            raise ValueError("spatial_only requires the surround cameras")
+        if cfg.spatial_collection and not cfg.stagec_v2:
+            raise ValueError("spatial_collection requires stagec_v2")
+        if cfg.balanced_collection_layouts and not cfg.sustained_collection:
+            raise ValueError("balanced_collection_layouts requires sustained_collection")
+        if cfg.match_ferry and not (
+            cfg.sustained_collection and cfg.stage_d and cfg.stage_d_ferry
+            and cfg.stage_d_ferry_blackout_only and not cfg.stage_d_ferry_dump_on_press
+            and cfg.stage_d_ferry_reward == 0 and cfg.stage_d_auto_ferry_load == 0
+            and not cfg.stage_d_owncourt_loop
+        ):
+            raise ValueError("match_ferry requires blackout-only manual ferry without legacy rewards")
+        if cfg.sustained_collection and (
+            not cfg.stagec_v2 or tuple(cfg.cycle_v2_reset_modes) != ("trench_collect",)
+            or (cfg.stage_d_ferry and not cfg.match_ferry)
+            or not 0 < cfg.stage_d_opener_span_s <= cfg.episode_len_s
+        ):
+            raise ValueError("sustained_collection requires a timed trench_collect drill, ferry opt-in only")
+        if cfg.spatial_layout not in ("random", "left", "right"):
+            raise ValueError("spatial_layout must be random, left or right")
+        if cfg.spatial_layout != "random" and (
+            not cfg.spatial_collection or "collect" not in cfg.cycle_v2_reset_modes
+        ):
+            raise ValueError("Paired layouts require spatial_collection and a collect drill")
         if cfg.stage_d:
             if not cfg.stagec_v2:
                 raise ValueError("stage_d requires stagec_v2")
@@ -946,7 +1100,14 @@ class VecCompetitionEnv:
         if not cfg.stagec_v2:
             return
         modes = tuple(cfg.cycle_v2_reset_modes) or ("full",)
-        allowed = {"full", "postdump", "collect", "return", "bank", "opener", "live"}
+        allowed = {"full", "postdump", "collect", "return", "bank", "opener", "live",
+                   "trench_collect"}
+        if "trench_collect" in modes and not (
+            cfg.spatial_collection and cfg.spawn_under_trench and not cfg.lock_storage_extended
+            and cfg.stage_d and cfg.stage_d_preload and cfg.cycle_v2_skill_terminate
+            and not cfg.cycle_v2_require_ramp_out and not cfg.trench_start_jitter
+        ):
+            raise ValueError("trench_collect requires a compact preloaded trench start")
         if "bank" in set(cfg.cycle_v2_reset_modes or ()):  # stage_d_v1 wave-3
             if not cfg.stage_d:
                 raise ValueError("bank reset mode requires stage_d")
@@ -1127,7 +1288,8 @@ class VecCompetitionEnv:
         physx = PhysxSchema.PhysxSceneAPI.Apply(scene.GetPrim())
         physx.CreateEnableGPUDynamicsAttr(True)
         physx.CreateBroadphaseTypeAttr("GPU")
-        physx.CreateTimeStepsPerSecondAttr(60)
+        physx.CreateEnableCCDAttr(True)
+        physx.CreateTimeStepsPerSecondAttr(PHYSICS_HZ)
         physx.CreateGpuFoundLostPairsCapacityAttr(2097152)
         physx.CreateGpuTotalAggregatePairsCapacityAttr(2097152)
         physx.CreateGpuMaxRigidContactCountAttr(2097152)
@@ -1139,7 +1301,31 @@ class VecCompetitionEnv:
         env0 = f"{envs_root}/env_0"
         UsdGeom.Xform.Define(stage, env0)
         stage.GetPrimAtPath(env0).GetReferences().AddReference(self.cfg.template_usd)
+        if self.cfg.match_contacts:
+            from frc_rebuilt.rl.match_contacts import author_contacts
+            author_contacts(stage, env0, self.cfg.spacing_m,
+                            lobs=getattr(self.cfg, "catch_lobs", False))
+            if self.cfg.fuel_skirt:
+                from frc_rebuilt.rl.match_contacts import author_fuel_skirt
+                author_fuel_skirt(stage, env0)
+            if self.cfg.large_hopper:
+                from frc_rebuilt.rl.hopper import author_hopper
+                author_hopper(stage, env0)
+            if self.cfg.press_foam:
+                from frc_rebuilt.rl.match_contacts import author_press_foam
+                author_press_foam(stage, env0, self.cfg.preserve_damping_ratio)
+            if self.cfg.fuel_core:
+                from frc_rebuilt.rl.match_contacts import author_fuel_cores
+                author_fuel_cores(stage, env0)
+            if self.cfg.roller_contact:
+                from frc_rebuilt.rl.match_contacts import author_roller_contact
+                author_roller_contact(stage, env0)
 
+        if self.shared_field:
+            self._author_teammates(stage, env0)
+        if self.cfg.roller_contact:
+            from frc_rebuilt.rl.match_contacts import verify_roller_contact
+            verify_roller_contact(stage, env0, self.mates if self.shared_field else ())
         cloner = GridCloner(spacing=self.cfg.spacing_m)
         cloner.define_base_env(envs_root)
         paths = cloner.generate_paths(f"{envs_root}/env", self.cfg.num_envs)
@@ -1152,8 +1338,11 @@ class VecCompetitionEnv:
         self.env_origins = np.asarray(positions, dtype=np.float32)
 
         self.sim = SimulationContext(
-            physics_dt=1 / 60, rendering_dt=1 / 60, stage_units_in_meters=1.0
+            physics_dt=1 / PHYSICS_HZ, rendering_dt=1 / 60, stage_units_in_meters=1.0
         )
+        # Isaac's context constructor can overwrite the authored scene flags.
+        if self.cfg.gpu_solver:
+            configure_gpu_solver(self.sim.get_physics_context())
         self.sim.reset()
 
     def _build_views(self) -> None:
@@ -1176,6 +1365,8 @@ class VecCompetitionEnv:
         )
         env0_fuel = [p for p in fuel_prims if "/env_0/" in p]
         self.fuel_per_env = len(env0_fuel)
+        if self.shared_field:
+            art_roots = [p for p in art_roots if "/env_0/Robot/" in p]
         robot_expr = art_roots[0].replace("/env_0/", "/env_.*/")
         fuel_expr = env0_fuel[0].rsplit("/", 1)[0].replace("/env_0/", "/env_.*/") + "/Fuel_.*"
 
@@ -1191,6 +1382,9 @@ class VecCompetitionEnv:
         self._fuel_home, self._fuel_home_quat = first.get_world_poses()
 
         env0_robot_root = art_roots[0]
+        # Archived templates retain the fold servo tuned for their own
+        # chassis. All GridCloner copies share the same source articulation.
+        guarded = bool(self.stage.GetPrimAtPath(env0_robot_root + "/chassis/Underbody/Lip_0"))
         self.slots: list[EnvSlot] = []
         for i in range(self.cfg.num_envs):
             origin = self.env_origins[i]
@@ -1199,7 +1393,11 @@ class VecCompetitionEnv:
             controller = CompetitionRobotController(
                 alliance_lock="blue",
                 usd_root_path=env0_robot_root.replace("/env_0/", f"/env_{i}/"),
+                guarded=guarded,
             )
+            # The older training configurations keep their original cutoff.
+            controller.intake_retry_enabled = self.cfg.fuel_skirt
+            controller.large_hopper = self.cfg.large_hopper
             controller.initialize(articulation)
             router = HubRouter(fuel_view, self.fuel_per_env, seed=self.cfg.seed + i)
             router.sandbox = bool(self.cfg.sandbox_scoring)
@@ -1224,6 +1422,8 @@ class VecCompetitionEnv:
     def _build_cameras(self) -> None:
         self.cameras: dict[tuple[int, str], Any] = {}
         if not self.cfg.cameras:
+            if self.cfg.surround_observation:
+                raise ValueError("Surround observation requires cameras")
             return
         from isaacsim.sensors.camera import Camera
         from frc_rebuilt.competition_robot import (
@@ -1234,43 +1434,61 @@ class VecCompetitionEnv:
         )
 
         names = self.cfg.camera_names or CAMERA_BASELINE_NAMES
+        if self.cfg.surround_observation:
+            from frc_rebuilt.competition_robot import CAMERA_SURROUND_NAMES
+            if tuple(names) != CAMERA_BASELINE_NAMES:
+                raise ValueError("Surround observation requires the default RGB view order")
+            names = CAMERA_SURROUND_NAMES
+        if len(set(names)) != len(names) or not set(names).issubset(CAMERA_PRIM_PATHS):
+            raise ValueError(f"Invalid or duplicate policy camera names: {names!r}")
         self.camera_names = tuple(names)
         self.camera_resolution = CAMERA_RESOLUTION
         for slot in self.slots:
             root = slot.controller.usd_root_path
             for name in names:
                 path = CAMERA_PRIM_PATHS[name].replace(ROBOT_ROOT_PATH, root, 1)
+                validate_camera_prim(self.stage, path, name)
                 camera = Camera(prim_path=path, resolution=CAMERA_RESOLUTION)
                 camera.initialize()
+                if self.cfg.surround_observation:
+                    camera.add_distance_to_image_plane_to_frame()
                 self.cameras[(slot.index, name)] = camera
         # RTX render products publish allocated all-black buffers while they
         # start up asynchronously (same race the camera-preview tool fixed).
-        # Gate on real content once, so the first policy observation is valid.
-        # NOTE: headless Camera annotators are only fed by full Kit updates
-        # (sim.step(render=True)); a bare sim.render() leaves them black.
+        # Use full Kit steps for startup. Subsequent observations also verify
+        # the timestamp after each step and reset.
         self._camera_ready = False
-        stds: dict[tuple[int, str], float] = {}
-        for _ in range(300):
+        consecutive = 0
+        for attempt in range(300):
             self.sim.step(render=True)
-            stds = {
-                key: (
-                    float(np.asarray(camera.get_rgba())[..., :3].std())
-                    if np.asarray(camera.get_rgba()).size
-                    else 0.0
-                )
-                for key, camera in self.cameras.items()
-            }
-            if all(value > 1.0 for value in stds.values()):
-                self._camera_ready = True
-                break
-        laggards = sorted(
-            (key for key, value in stds.items() if value <= 1.0), key=str
-        )
-        print(
-            f"VECENV_CAMERAS_READY {self._camera_ready}"
-            + (f" laggards={laggards}" if laggards else ""),
-            flush=True,
-        )
+            try:
+                if self.cfg.match_contacts and self.cfg.surround_observation:
+                    from frc_rebuilt.rl.camera import check_startup_frames
+                    check_startup_frames(self.cameras, self.camera_names, self.camera_resolution,
+                                         self.cfg.num_envs, float(self.sim.current_time),
+                                         float(self.sim.get_rendering_dt()))
+                    # Previously the very first action could lose the second
+                    # field's last camera after a single healthy RGBA read.
+                    # Start after the render queue has turned over. This is
+                    # before reset, outside all clocks, policy tapes and scores.
+                    consecutive += 1
+                    if consecutive < 4:
+                        if attempt == 299:
+                            raise CameraFrameError("Rig failed to stabilize")
+                        continue
+                else:
+                    read_camera_batch(
+                        self.cameras, self.camera_names, self.camera_resolution,
+                        self.cfg.num_envs,
+                    )
+            except CameraFrameError as exc:
+                consecutive = 0
+                if attempt == 299:
+                    raise CameraFrameError(f"Camera startup timed out: {exc}") from exc
+                continue
+            self._camera_ready = True
+            print("VECENV_CAMERAS_READY True", flush=True)
+            break
 
     # -- physics health ----------------------------------------------------
     def _detect_unhealthy(self) -> np.ndarray:
@@ -1282,12 +1500,16 @@ class VecCompetitionEnv:
         """
         cfg = self.cfg
         bad = np.zeros(cfg.num_envs, dtype=bool)
+        last_fuel = None
         for slot in self.slots:
             i = slot.index
             try:
                 pos, _ = slot.controller.chassis_pose()
                 lin, yaw_rate = slot.controller.chassis_velocity()
-                fv = np.asarray(slot.fuel.get_linear_velocities(), np.float32)
+                # Teammates share one physical view, fixed throughout this scan.
+                if slot.fuel is not last_fuel or last_fuel is None:
+                    fv = np.asarray(slot.fuel.get_linear_velocities(), np.float32)
+                    last_fuel = slot.fuel
             except Exception:
                 bad[i] = True
                 continue
@@ -1305,9 +1527,11 @@ class VecCompetitionEnv:
                 float(np.abs(lin).max(initial=0.0)) > cfg.max_robot_linear_speed
                 or abs(yaw_rate) > cfg.max_robot_angular_speed
                 or float(np.abs(pos).max(initial=0.0)) > cfg.max_position_abs
-                or (fv.size and float(np.abs(fv).max()) > cfg.max_fuel_speed)
             ):
                 bad[i] = True
+            elif fv.size and float(np.abs(fv).max()) > cfg.max_fuel_speed:
+                from frc_rebuilt.rl.match_contacts import only_lost_fuel_falling_fast
+                bad[i] = not only_lost_fuel_falling_fast(slot, fv, cfg.max_fuel_speed)
         return bad
 
     # -- reset -------------------------------------------------------------
@@ -1337,24 +1561,26 @@ class VecCompetitionEnv:
         """Relocate the LAST neutral_refill_count balls to the shallow-neutral curriculum
         cluster (small per-ball jitter), leaving the rest at their template positions."""
         cfg = self.cfg
-        n = min(int(cfg.neutral_refill_count), int(positions.shape[0]))
+        pool = _neutral_floor_ids(positions)
+        n = min(int(cfg.neutral_refill_count), len(pool))
         if n <= 0:
             return positions
         positions = positions.copy()
         z = float(np.median(self._fuel_home[:, 2]))          # template rest height (floor)
         grid = self._refill_grid(n, cfg.neutral_refill_center, cfg.neutral_refill_spread, z)
         grid[:, :2] += self.rng.uniform(-0.12, 0.12, size=(n, 2)).astype(np.float32)
-        positions[positions.shape[0] - n:] = grid
+        grid[:, :2] = np.clip(grid[:, :2], (-3.75, -2.46), (3.75, 2.46))
+        positions[pool[-n:]] = grid
+        _space_neutral_drill(positions)
         return positions
 
     @staticmethod
     def _cycle_v2_holding_positions(indices: list[int]) -> np.ndarray:
         """Stable out-of-play parking slots, matching the hub-router hygiene pen."""
 
-        out = np.zeros((len(indices), 3), np.float32)
-        for row, ball_id in enumerate(indices):
-            out[row] = (9.0 + float(ball_id) * 0.002, 0.0, -2.0)
-        return out
+        from frc_rebuilt.rl.hygiene import pen_slots
+
+        return pen_slots(np.asarray(indices))
 
     def _configure_cycle_v2_reserve(
         self, slot: EnvSlot, positions: np.ndarray
@@ -1383,11 +1609,7 @@ class VecCompetitionEnv:
         ):
             depleted = int(self.cfg.cycle_v2_postdump_depleted_count)
             home = np.asarray(self._fuel_home, np.float32)
-            candidates = np.flatnonzero(
-                (home[:, 1] >= -2.55)
-                & (np.abs(home[:, 0]) <= 4.5)
-                & (home[:, 2] >= -0.25)
-            )
+            candidates = _neutral_floor_ids(home)
             if candidates.size < depleted:
                 raise ValueError(
                     "postdump depletion exceeds available neutral-field FUEL"
@@ -1412,8 +1634,10 @@ class VecCompetitionEnv:
             raise ValueError(
                 f"Stage C v2 reserve needs {total} FUEL, template has {slot.fuel.count}"
             )
-        first = int(slot.fuel.count) - total
-        all_ids = list(range(first, int(slot.fuel.count)))
+        pool = _neutral_floor_ids(positions)
+        if len(pool) < total:
+            raise ValueError("Insufficient neutral FUEL for RETURN")
+        all_ids = pool[-total:].tolist()
         slot.cycle_v2_reserved_ids.update(all_ids)
         slot.cycle_v2_reserved_batches.extend(
             [all_ids[i : i + count] for i in range(0, len(all_ids), count)]
@@ -1462,8 +1686,14 @@ class VecCompetitionEnv:
         slot.fuel.set_angular_velocities(zeros, indices=indices)
         return tuple(batch)
 
+    def _varied_trench_layout(self, slot: EnvSlot) -> bool:
+        return slot.index % 2 == 1 if self.cfg.balanced_collection_layouts else self.rng.random() < .5
+
     def _reset_slot(self, slot: EnvSlot) -> None:
         cfg = self.cfg
+        if cfg.match_ferry:
+            # The same live scene can alternate policy and control batches.
+            self._validate_cycle_v2_cfg()
         v2_mode = self._cycle_v2_mode(slot.index) if cfg.stagec_v2 else "legacy"
         slot.cycle_v2_mode = v2_mode
         slot.cycle_v2_return_preload_count = 0
@@ -1471,7 +1701,7 @@ class VecCompetitionEnv:
         # prefix (or in legacy mode).  Suffix-only skill streams can randomize
         # their lane immediately; FULL chooses the nearest ramp at first latch.
         slot.cycle_v2_ramp_side = 1.0
-        if cfg.stagec_v2 and v2_mode != "full":
+        if cfg.stagec_v2 and v2_mode not in ("full", "trench_collect"):
             slot.cycle_v2_ramp_side = -1.0 if self.rng.random() < 0.5 else 1.0
         neutral_loaded = bool(
             cfg.spawn_under_trench and cfg.neutral_loaded_prob > 0.0
@@ -1479,15 +1709,15 @@ class VecCompetitionEnv:
         )
         slot.episode_neutral_loaded = neutral_loaded
         if cfg.stagec_v2 and v2_mode == "live":
-            hx, hy = -0.0199, -3.6874
+            hx, hy = 0.0, -3.6449
             preloaded = True          # chamber filled below, as `return` does
-            x, y = hx, hy + 2.2       # fallback if rejection sampling fails
+            x, y = hx, hy - 2.2       # fallback if rejection sampling fails
             for _ in range(25):
                 ang = float(self.rng.uniform(-math.pi, math.pi))
                 rad = float(self.rng.uniform(1.8, 4.2))
                 cx = hx + rad * math.cos(ang)
                 cy = hy + rad * math.sin(ang)
-                if cy < -2.95 and abs(cx) < 3.6:   # our court, past the board
+                if -7.0 < cy < -5.05 and abs(cx) < 3.2:   # our court, past the board
                     x, y = cx, cy
                     break
             yaw = math.atan2(hy - y, hx - x) + math.radians(
@@ -1498,13 +1728,23 @@ class VecCompetitionEnv:
             # Return-skill stream: already across the ramp with a qualified
             # target load.  The reserved batch is preloaded below after the
             # FUEL bodies and controller have been reset.
-            hx, hy = -0.0199, -3.6874
+            hx, hy = 0.0, -3.6449
             preloaded = True
             x = slot.cycle_v2_ramp_side * float(self.rng.uniform(1.25, 1.85))
             y = float(self.rng.uniform(-1.35, -0.75))
             bearing = math.atan2(hy - y, hx - x)
             yaw = bearing + math.radians(float(self.rng.uniform(-12.0, 12.0)))
             z = 0.02
+        elif cfg.spatial_collection and v2_mode == "collect":
+            # Use the same three pose draws as an ordinary collect reset,
+            # including in the paired drill, so FULL slots keep their RNG.
+            preloaded = False
+            x = slot.cycle_v2_ramp_side * float(self.rng.uniform(0., 1.8))
+            y = float(self.rng.uniform(-1.75, -1.30))
+            yaw = math.radians(float(self.rng.uniform(25., 155.)))
+            if cfg.spatial_layout != "random":
+                x, y, yaw = 0., -1.55, math.pi / 2
+            z = .02
         elif cfg.stagec_v2 and v2_mode == "collect":
             # Collection-skill stream: just beyond the preferred ramp, empty,
             # extended, and facing the event-released shallow-neutral cluster.
@@ -1557,7 +1797,7 @@ class VecCompetitionEnv:
             # 2nd-cycle RETURN curriculum: spawn in DEEP neutral, LOADED, extended, nose at
             # the hub, so the only task is cross back over the board -> shoot -> score. Trains
             # the back half of the 2nd cycle that exploration never reached from the trench.
-            hx, hy = -0.0199, -3.6874
+            hx, hy = 0.0, -3.6449
             preloaded = True
             side = -1.0 if self.rng.random() < 0.5 else 1.0
             x = side * float(self.rng.uniform(0.9, 2.2))          # aligned to a hub ramp lane
@@ -1576,21 +1816,24 @@ class VecCompetitionEnv:
             preloaded = False
             x, y, z = (float(v) for v in _TRENCH_XYZ)
             yaw = math.radians(float(_TRENCH_YAW))
+            if self.shared_field:
+                x, y, z = self.starts[slot.index]
             # per-env pose jitter: the trench start is otherwise BIT-IDENTICAL and
             # resets in LOCKSTEP across envs, so one env's settle-step physics trip
             # hits all envs on the same step and the unhealthy.all() heuristic misreads
             # it as global-solver corruption -> whole-process exit(4). Small jitter
             # decorrelates them (stays well inside the clear trench opening x 2.72-4.00).
-            x += float(self.rng.uniform(-0.04, 0.04))
-            y += float(self.rng.uniform(-0.04, 0.04))
-            yaw += math.radians(float(self.rng.uniform(-6.0, 6.0)))
+            if cfg.trench_start_jitter:
+                x += float(self.rng.uniform(-0.04, 0.04))
+                y += float(self.rng.uniform(-0.04, 0.04))
+                yaw += math.radians(float(self.rng.uniform(-6.0, 6.0)))
         else:
             # stage B mix: preloaded episodes start HOLDING fuel at a LEGAL shooting
             # pose - a ring around the blue hub, inside our own court (past the board
             # at y=-2.775) and within auto-aim range (1.8-4.8 m) - so the robot learns
             # to fire and score from a legal spot. Cold episodes spawn in the neutral
             # middle and must collect + drive across the board to score.
-            hx, hy = -0.0199, -3.6874
+            hx, hy = 0.0, -3.6449
             preloaded = bool(cfg.preload_prob > 0.0 and self.rng.random() < cfg.preload_prob)
             # ramp-teaching: a slice of the COLD episodes start on a hub RAMP lane in
             # the neutral zone, facing the hub, preloaded - so the shortest path to a
@@ -1614,7 +1857,7 @@ class VecCompetitionEnv:
                     ang = float(self.rng.uniform(-math.pi, math.pi))
                     rad = float(self.rng.uniform(1.8, 4.8))
                     cx, cy = hx + rad * math.cos(ang), hy + rad * math.sin(ang)
-                    if cy < -2.85 and abs(cx) < 3.9:   # own court + inside field width
+                    if -7.0 < cy < -5.05 and abs(cx) < 3.2:   # own court + inside field width
                         x, y = cx, cy
                         break
                 yaw = math.radians(
@@ -1637,7 +1880,7 @@ class VecCompetitionEnv:
             _side = -1.0 if self.rng.random() < 0.5 else 1.0
             x = _side * float(self.rng.uniform(0.9, 2.2))
             y = float(self.rng.uniform(-1.6, 0.2))
-            _hx, _hy = -0.0199, -3.6874
+            _hx, _hy = 0.0, -3.6449
             yaw = math.atan2(_hy - y, _hx - x) + math.radians(
                 float(self.rng.uniform(-25.0, 25.0))
             )
@@ -1661,9 +1904,35 @@ class VecCompetitionEnv:
         )
         slot.articulation.set_velocities_zero()
 
+        # Clear rotational momentum and drive targets left by the last policy.
+        slot.articulation.set_joint_velocities(
+            np.zeros(len(slot.articulation.dof_names), dtype=np.float32)
+        )
         # FUEL back to the template layout, at rest. CURRICULUM: with neutral_refill_prob,
         # relocate a subset to the shallow-neutral cluster so a 2nd cycle has near balls.
         fuel_pos = self._fuel_home.copy()
+        # Mix untouched staging with new layouts at the same fixed trench pose.
+        # Draw each reset even if the pose and all controller state are identical.
+        varied_trench = v2_mode == "trench_collect" and self._varied_trench_layout(slot)
+        if self.shared_field:
+            varied_trench = self.team_varied
+        if varied_trench and (not self.shared_field or slot.index == 0):
+            from frc_rebuilt.rl.fuel_layout import collection_layout
+
+            ids = _neutral_floor_ids(fuel_pos)
+            if slot.fuel.count == 504:
+                end = 408 + 8 * (len(self.slots) if self.shared_field else 1)
+                ids = ids[(ids < 408) | (ids >= end)]
+            fuel_pos[ids] = collection_layout(len(ids), x, y, self.rng)
+        if cfg.spatial_collection and v2_mode == "collect":
+            from frc_rebuilt.rl.fuel_layout import collection_layout
+
+            ids = _neutral_floor_ids(fuel_pos)
+            # Sample one seed from a disjoint PCG stream without advancing
+            # the main stream. Layouts are independent of robot pose draws.
+            layout_rng = np.random.default_rng(self.rng.bit_generator.jumped().random_raw())
+            fuel_pos[ids] = collection_layout(len(ids), x, y, layout_rng, cfg.spatial_layout,
+                                              distractors=cfg.spatial_distractors)
         if cfg.neutral_refill_count > 0 and self.rng.random() < cfg.neutral_refill_prob:
             fuel_pos = self._neutral_refill(fuel_pos)
         # STAGE-D2: scatter the neutral/away FUEL for the blackout drill so the
@@ -1678,8 +1947,7 @@ class VecCompetitionEnv:
             # into a few edge/corner-biased clumps, then jitter the rest, so the
             # blackout drill cannot memorise one layout.  Our own court is left
             # untouched -- the seeded stockpile below needs its exact grid.
-            _m = fuel_pos[:, 1] > -2.775
-            _idx = np.flatnonzero(_m)
+            _idx = _neutral_floor_ids(fuel_pos)
             if _idx.size:
                 _NX, _NY = 3.90, 2.775   # neutral-zone half-width / half-depth
                 _nmove = int(_idx.size * min(1.0, max(0.0, _bs)))
@@ -1711,75 +1979,35 @@ class VecCompetitionEnv:
                 # keep everything inside the field and out of our own court
                 fuel_pos[_idx, 0] = np.clip(fuel_pos[_idx, 0], -_NX, _NX)
                 fuel_pos[_idx, 1] = np.clip(fuel_pos[_idx, 1], -2.70, _NY)
-        slot.stage_d_bank_seed_ids = ()
-        if (
-            cfg.stagec_v2
-            and v2_mode == "live"
-            and int(cfg.stage_d_live_stockpile) > 0
-        ):
-            _n_seed = int(cfg.stage_d_live_stockpile)
-            _order = np.argsort(-fuel_pos[:, 1])
-            _seed_idx = [int(i) for i in _order[:_n_seed]]
-            # Six rows x ~10 columns = ~60 distinct spots, so a 60-ball floor
-            # pile does not stack balls on top of each other.  The hub approach
-            # lane (|x| < 0.85) stays clear so the robot can still reach it.
-            _spots = []
-            for _sy in (-4.10, -4.40, -4.70, -5.00, -5.30, -5.60):
-                for _k in range(11):
-                    _sx = -2.25 + 0.45 * _k
-                    if abs(_sx) < 0.85:
-                        continue
-                    _spots.append((_sx, _sy))
-            for _j, _fi in enumerate(_seed_idx):
-                _sx, _sy = _spots[_j % len(_spots)]
-                fuel_pos[_fi, 0] = _sx + float(self.rng.uniform(-0.10, 0.10))
-                fuel_pos[_fi, 1] = _sy + float(self.rng.uniform(-0.10, 0.10))
-                fuel_pos[_fi, 2] = 0.075
-            slot.stage_d_bank_seed_ids = tuple(_seed_idx)
-        if (
-            cfg.stagec_v2
-            and v2_mode == "bank"
-            and float(getattr(slot, "stage_d_bank_t0", 0.0))
-            == float(cfg.stage_d_bank_clock_b)
-            and int(cfg.stage_d_bank_stockpile) > 0
-        ):
-            # Seed an ENTITLED own-court stockpile for the late-start variant:
-            # teleport the deepest-neutral template balls onto the own-court
-            # floor behind the hub (postdump-depleted teleport precedent).
-            # They are marked qualified + already-ferried below, so they carry
-            # the +10 entitlement for conversion but can never re-mint ferry
-            # reward.  Grid keeps 0.45 m spacing clear of the hub footprint.
-            n_seed = min(int(cfg.stage_d_bank_stockpile), 16)
-            order = np.argsort(-fuel_pos[:, 1])  # farthest north first
-            seed_idx = [int(i) for i in order[:n_seed]]
-            spots = []
-            for row, sy in ((0, -4.35), (1, -4.80)):
-                for k in range(8):
-                    sx = -1.75 + 0.5 * k
-                    if abs(sx) < 0.85:
-                        continue  # keep the hub approach lane clear
-                    spots.append((sx, sy))
-            for j, fi in enumerate(seed_idx):
-                sx, sy = spots[j % len(spots)]
-                fuel_pos[fi, 0] = sx + float(self.rng.uniform(-0.06, 0.06))
-                fuel_pos[fi, 1] = sy + float(self.rng.uniform(-0.06, 0.06))
-                fuel_pos[fi, 2] = 0.075
-            slot.stage_d_bank_seed_ids = tuple(seed_idx)
+                _space_neutral_drill(fuel_pos)
+        stockpile = 0
+        if v2_mode == "live":
+            stockpile = int(cfg.stage_d_live_stockpile)
+        elif v2_mode == "bank" and slot.stage_d_bank_t0 == cfg.stage_d_bank_clock_b:
+            stockpile = int(cfg.stage_d_bank_stockpile)
+        slot.stage_d_bank_seed_ids = _seed_stockpile(fuel_pos, stockpile, x, y, self.rng)
         fuel_pos = self._configure_cycle_v2_reserve(slot, fuel_pos)
-        slot.fuel.set_world_poses(
-            positions=fuel_pos,
-            orientations=self._fuel_home_quat.copy(),
-            indices=np.arange(slot.fuel.count),
-        )
-        zeros = np.zeros((slot.fuel.count, 3), np.float32)
-        slot.fuel.set_linear_velocities(zeros, indices=np.arange(slot.fuel.count))
-        slot.fuel.set_angular_velocities(zeros, indices=np.arange(slot.fuel.count))
+        fuel_pos = _clear_spawn(fuel_pos, x, y, yaw)
+        if not self.shared_field or slot.index == 0:
+            if self.shared_field:
+                for sx, sy, _ in self.starts[1:]:
+                    fuel_pos = _clear_spawn(fuel_pos, sx, sy, yaw)
+            slot.fuel.set_world_poses(
+                positions=fuel_pos,
+                orientations=self._fuel_home_quat.copy(),
+                indices=np.arange(slot.fuel.count),
+            )
+            zeros = np.zeros((slot.fuel.count, 3), np.float32)
+            slot.fuel.set_linear_velocities(zeros, indices=np.arange(slot.fuel.count))
+            slot.fuel.set_angular_velocities(zeros, indices=np.arange(slot.fuel.count))
 
         # fresh robot logic state: EVERYTHING per-episode is cleared, including
         # drive slew memory and the shooter FSM (reviewer finding: FSM/motion
         # state used to leak across episodes)
         controller = slot.controller
         controller.reset_match_state()
+        controller.match_ferry = cfg.match_ferry
+        controller.ferry_target_y_m = controller.ferry_lane_x_m = 0.
         if cfg.stage_d and cfg.stage_d_ferry:
             # "Land the bank on the return path": steer the ferry solver's
             # landing target (see competition_robot.solve_ferry overrides).
@@ -1791,104 +2019,41 @@ class VecCompetitionEnv:
         # neutral-loaded curriculum starts EXTENDED (already collected, ready to shoot).
         start_extended = (
             neutral_loaded
-            or (cfg.stagec_v2 and v2_mode in ("postdump", "collect", "return", "bank"))
+            or (cfg.stagec_v2 and v2_mode in ("postdump", "collect", "return", "bank", "live"))
             or (bool(cfg.lock_storage_extended) and not cfg.spawn_under_trench)
         )
         controller.snap_storage_state(start_extended)
+        controller.drive_swerve(0., 0., 0.)
         controller.intake_on = False
         v2_preload_ids: list[int] = []
         if preloaded:
             if cfg.stagec_v2 and v2_mode in ("return", "live"):
-                # Consume a whole reserved batch.  The competition reset helper
-                # has eight collision-safe physical preload slots (the chamber
-                # can grow to 60 through the real intake during play), so seed
-                # only what preload() actually accepted.  The true COLLECT ->
-                # The RETURN gate follows target_load; this skill start is already
-                # in RETURN and intentionally practices its back half safely.
-                # `live` (section 3) has no reserved batches -- those are built
-                # for the return micro-skill -- so fall back to the general pool
-                # rather than popping an empty list.
-                batch = (
-                    slot.cycle_v2_reserved_batches.pop(0)
-                    if slot.cycle_v2_reserved_batches
-                    else None
-                )
-                # The source robot exposes eight collision-safe physical
-                # preload anchors.  This stream is explicitly an eight-ball
-                # return/score micro-skill; FULL uses the configured collection gate.
-                count = min(
-                    int(cfg.cycle_v2_target_load), int(RETURN_SKILL_PRELOAD)
-                )
-                if batch is None:
-                    controller.preload(slot.fuel, count=count)
+                if v2_mode == "return":
+                    batch = slot.cycle_v2_reserved_batches.pop(0)
+                    count = min(int(cfg.cycle_v2_target_load), int(RETURN_SKILL_PRELOAD))
+                    controller.preload(slot.fuel, count=count, indices=list(batch[:count]))
                 else:
-                    controller.preload(
-                        slot.fuel, count=count, indices=list(batch[:count])
-                    )
-                if v2_mode == "live" and int(cfg.stage_d_live_chamber) > len(
-                    controller.magazine
-                ):
-                    # Fill the chamber the way play does: drop the balls INSIDE
-                    # the hopper envelope and let the per-step geometric capture
-                    # detect them.  HOPPER_MIN/MAX_LOCAL are robot-local, so
-                    # convert through the chassis pose.  Inset by a ball radius
-                    # so nothing spawns intersecting a collider wall.
-                    from frc_rebuilt.competition_robot import (
-                        HOPPER_MAX_LOCAL,
-                        HOPPER_MIN_LOCAL,
-                        quat_wxyz_to_matrix,
-                    )
+                    from frc_rebuilt.competition_robot import quat_wxyz_to_matrix
 
-                    _want = int(cfg.stage_d_live_chamber)
-                    _used = set(controller.magazine) | set(
-                        getattr(slot, "stage_d_bank_seed_ids", ()) or ()
-                    )
-                    _extra = [
-                        int(i)
-                        for i in range(int(slot.fuel.count) - 1, -1, -1)
-                        if int(i) not in _used
-                    ][: max(0, _want - len(controller.magazine))]
-                    if _extra:
-                        _pos, _quat = controller.chassis_pose()
-                        _rot = quat_wxyz_to_matrix(_quat)
-                        _lo = np.asarray(HOPPER_MIN_LOCAL, np.float32) + 0.075
-                        _hi = np.asarray(HOPPER_MAX_LOCAL, np.float32) - 0.075
-                        # FUEL is ~0.13 m across; use a 0.155 m pitch in all
-                        # three axes and derive how many actually fit.  Seeding
-                        # more than capacity used to clamp z and stack balls
-                        # inside one another, which NaN'd the sim.
-                        _pitch = 0.155
-                        _nx = max(1, int((_hi[0] - _lo[0]) / _pitch) + 1)
-                        _ny = max(1, int((_hi[1] - _lo[1]) / _pitch) + 1)
-                        _nz = max(1, int((_hi[2] - _lo[2]) / _pitch) + 1)
-                        _cap = _nx * _ny * _nz
-                        if len(_extra) > _cap:
-                            _extra = _extra[:_cap]
-                        _pts = []
-                        for _k in range(len(_extra)):
-                            _ix = _k % _nx
-                            _iy = (_k // _nx) % _ny
-                            _iz = _k // (_nx * _ny)
-                            _lx = _lo[0] + _pitch * _ix
-                            _ly = _lo[1] + _pitch * _iy
-                            _lz = _lo[2] + _pitch * _iz
-                            _pts.append([_lx, _ly, _lz])
-                        _local = np.asarray(_pts, np.float32)
-                        _world = _pos + _local @ _rot.T
-                        _ei = np.asarray(_extra, dtype=np.int32)
+                    want = int(cfg.stage_d_live_chamber)
+                    pool = _neutral_floor_ids(fuel_pos)
+                    anchors = len(controller.preload_slots)
+                    if not 0 <= want <= min(len(pool), anchors + len(_LIVE_EXTRA_LOCAL)):
+                        raise ValueError(f"Cannot safely stage a LIVE chamber of {want} balls")
+                    ids = pool[:want].tolist()
+                    controller.preload(slot.fuel, count=min(want, anchors), indices=ids[:anchors])
+                    if want > anchors:
+                        p, q = controller.chassis_pose()
+                        local = _LIVE_EXTRA_LOCAL[:want - anchors]
                         slot.fuel.set_world_poses(
-                            positions=_world.astype(np.float32), indices=_ei
+                            positions=(p + local @ quat_wxyz_to_matrix(q).T).astype(np.float32),
+                            indices=np.asarray(ids[anchors:], dtype=np.int32),
                         )
-                        slot.fuel.set_linear_velocities(
-                            np.zeros((len(_extra), 3), dtype=np.float32), indices=_ei
-                        )
-                # NOTE 2026-07-26: do NOT extend the chamber past the 8
-                # physical preload slots.  Adding magazine entries whose bodies
-                # are stowed off-field creates PHANTOM ammunition: the shooter
-                # feeds a ball that is not really there, nothing reaches the hub,
-                # and the real 8 never fire either (measured: scored 8 -> 0 and
-                # chamber_end stuck at 30).  A genuinely full chamber has to come
-                # from section 2 delivering it through real intake.
+                        # Seed custody and collection baselines before the first tick.
+                        controller.sync_magazine(slot.fuel)
+                        controller.balls_collected = 0
+                        if set(controller.magazine) != set(ids):
+                            raise RuntimeError("LIVE reset failed physical inventory check")
                 v2_preload_ids = list(controller.magazine)
                 slot.cycle_v2_return_preload_count = len(v2_preload_ids)
                 slot.cycle_v2_reserved_ids.difference_update(v2_preload_ids)
@@ -1901,6 +2066,7 @@ class VecCompetitionEnv:
         if (
             cfg.stage_d
             and cfg.stage_d_preload
+            and v2_mode in ("full", "opener", "legacy", "trench_collect")
             and cfg.spawn_under_trench
             and not preloaded
         ):
@@ -1911,8 +2077,10 @@ class VecCompetitionEnv:
             # seeded into protected_first_ids via the initial magazine).
             from frc_rebuilt.rules import MAX_FUEL_PRELOAD_PER_ROBOT
 
+            start_id = 408 + (8 * slot.index if self.shared_field else 0)
             controller.preload(
-                slot.fuel, count=int(MAX_FUEL_PRELOAD_PER_ROBOT)
+                slot.fuel, count=int(MAX_FUEL_PRELOAD_PER_ROBOT),
+                indices=list(range(start_id, start_id + 8)) if slot.fuel.count == 504 else None,
             )
 
         router = slot.router
@@ -1921,6 +2089,8 @@ class VecCompetitionEnv:
         router.released_watch.clear()
         router.exit_free_at.clear()
         router.funnel_entry.clear()
+        router._previous_positions = None
+        slot.out_of_play = set()
         router.scored = {"red": 0, "blue": 0}
         router.score_events.clear()   # custody telemetry — must clear with scored (Turn 32)
         router.detected = 0
@@ -1995,6 +2165,9 @@ class VecCompetitionEnv:
             )
             slot.stage_d_first_inactive = str(cfg.stage_d_first_inactive)
             router.match_first_inactive = str(cfg.stage_d_first_inactive)
+        if v2_mode == "trench_collect":
+            # Preserve the full-match clock features. No reset at the roof exit.
+            slot.stage_d_lane_end_s = float(cfg.stage_d_opener_span_s)
         if cfg.stagec_v2 and v2_mode == "opener":
             # episode_len_s stays the real 160 so proprio idx7/29 and
             # return_time_guard keep FULL-match semantics; only the lane end
@@ -2021,6 +2194,7 @@ class VecCompetitionEnv:
 
             phase = {
                 "full": CyclePhase.FIRST_CYCLE,
+                "trench_collect": CyclePhase.LEAVE,
                 "postdump": CyclePhase.LEAVE,
                 "collect": CyclePhase.COLLECT,
                 "return": CyclePhase.RETURN,
@@ -2030,6 +2204,7 @@ class VecCompetitionEnv:
             }[v2_mode]
             cycle_cfg = CycleV2Config(
                 target_load=int(cfg.cycle_v2_target_load),
+                sustained_collection=cfg.sustained_collection,
                 preferred_load=(
                     int(cfg.cycle_v2_preferred_repeat_load)
                     if bool(cfg.cycle_v2_collect_until_preferred)
@@ -2049,6 +2224,14 @@ class VecCompetitionEnv:
                 cycle_score_fraction=float(cfg.cycle_v2_score_fraction),
                 cycle_score_floor=int(cfg.cycle_v2_score_floor),
             )
+            if v2_mode == "trench_collect":
+                from dataclasses import replace
+                from frc_rebuilt.competition_robot import BLUE_TRENCH_NEUTRAL_EDGE_Y_M
+
+                # One centimetre beyond the deployment interlock.
+                cycle_cfg = replace(cycle_cfg, away_enter=(
+                    BLUE_TRENCH_NEUTRAL_EDGE_Y_M + _TRENCH_CLEAR_MARGIN_M + .01
+                ))
             slot.cycle_v2 = CycleV2State(cycle_cfg)
             position, _ = controller.chassis_pose()
             slot.cycle_v2.reset(
@@ -2056,9 +2239,9 @@ class VecCompetitionEnv:
                 position,
                 score=0,
                 phase=phase,
-                qualified_ids=(v2_preload_ids if v2_mode == "return" else ()),
+                qualified_ids=v2_preload_ids,
             )
-            if cfg.stagec_v2 and v2_mode == "bank":
+            if v2_mode in ("bank", "live"):
                 # Seeded stockpile balls carry their +10 entitlement so the
                 # own-court loop can convert them at reactivation.  They sit on
                 # the FLOOR, not in the chamber, so they cannot go through
@@ -2145,6 +2328,17 @@ class VecCompetitionEnv:
                 "collect_exit_stall": 0,
                 "collect_exit_clock": 0,
             }
+            if v2_mode == "trench_collect":
+                slot.cycle_v2_stats.update(
+                    cleared_trench=False, clear_s=None, first_pickup_s=None,
+                    new_held=0, peak_new_held=0, side_wall_s=0.,
+                    fuel_layout="random" if varied_trench else "official",
+                )
+                if cfg.sustained_collection:
+                    slot.cycle_v2_stats.update(
+                        sustained_collection=True, first_15_s=None, last_peak_s=None,
+                        idle_collect_s=0., wall_idle_s=0.,
+                    )
             slot.cycle_v2_penalty_spent = {
                 "leave": 0.0,
                 "return": 0.0,
@@ -2182,17 +2376,18 @@ class VecCompetitionEnv:
         slot.dump_remaining_count = 0
         slot.dump_lost_aim_ticks = 0
         slot.ferry_fires = 0          # across the boundary (Turn 18)
+        slot.match_ferry_fired_this_step.clear()
+        slot.match_ferry_landed_this_step.clear()
+        slot.match_scored_this_step.clear()
         slot.ferried_ids = set()               # STAGE-D1B: distinct balls
         if cfg.stagec_v2 and v2_mode in ("bank", "live"):
             # Seeds are already "ferried": custody-once means they can convert
             # (+10 via the oc loop) but never re-mint the ferry reward.
             slot.ferried_ids |= set(getattr(slot, "stage_d_bank_seed_ids", ()))
-        slot.ferry_prev_mag_ids = frozenset()  # repatriated; credited once each
         slot.owncourt_collectable = 0          # STAGE-D1C: ground balls in own court
         slot.owncourt_score_active = False     # STAGE-D1C: inside an own-court SCORE window
         slot.owncourt_dump_ledgers = []        # STAGE-D1D: own-court volley ledgers
         slot.active_ferry_this_step = False    # STAGE-D1E: hub-live ferry-press flag
-        slot.owncourt_prev_ent_in_mag = 0      # STAGE-D1F: re-intake pull tracker
         slot.stage_d_masked_ferries = 0        # STAGE-D1G: live-window ferry no-ops
         slot.stage_d_small_ferries = 0         # stage_d_v1 wave-2: under-min-load ferry no-ops
         slot.forced_reset_settle_s = 0.0  # hidden shared-scene physics time since this
@@ -2202,8 +2397,8 @@ class VecCompetitionEnv:
     def reset_all(self) -> np.ndarray:
         for slot in self.slots:
             self._reset_slot(slot)
-        # settle one physics step so poses/velocities take effect
-        self.sim.step(render=False)
+        # Feed the render products for the new pose on this same settle tick.
+        step_frame(self.sim, render=bool(self.cameras))
         return np.arange(self.cfg.num_envs)
 
     def _cycle_v2_target_distance(self, slot: EnvSlot, phase, position) -> float | None:
@@ -2213,13 +2408,17 @@ class VecCompetitionEnv:
 
         x, y = float(position[0]), float(position[1])
         side = float(slot.cycle_v2_ramp_side)
+        if phase is CyclePhase.LEAVE and slot.cycle_v2_mode == "trench_collect":
+            return max(0., slot.cycle_v2.config.away_enter - y)
         if phase is CyclePhase.LEAVE and bool(self.cfg.cycle_v2_require_ramp_out):
             # The nearest outbound ramp is observable from the current pose.
             # Avoid making LEAVE depend on a hidden retained side while the
             # robot is near the hub centre.
             if abs(x) > float(self.cfg.cycle_v2_ramp_side_deadband_x):
                 side = -1.0 if x < 0.0 else 1.0
-        if phase is CyclePhase.FIRST_CYCLE:
+        if phase is CyclePhase.FIRST_CYCLE or (
+            phase is CyclePhase.COLLECT and self.cfg.spatial_collection
+        ):
             return None
         targets = {
             CyclePhase.LEAVE: (side * 1.55, -2.35),
@@ -2503,11 +2702,7 @@ class VecCompetitionEnv:
             i = int(raw)
             if i in magazine or not (0 <= i < n):
                 continue
-            if (
-                abs(float(balls[i, 0])) <= 8.2
-                and abs(float(balls[i, 1])) <= 8.2
-                and float(balls[i, 1]) <= board_y
-            ):
+            if on_court_floor(balls[i], board_y):
                 count += 1
         slot.owncourt_collectable = count
         return count >= int(cfg.stage_d_owncourt_min_balls)
@@ -2776,8 +2971,46 @@ class VecCompetitionEnv:
         slot.cycle_v2_outer_rail_spent += penalty
         return -penalty
 
+    def _record_trench_step(self, slot: EnvSlot, step, x: float) -> float:
+        """Track held fuel after clearance and charge only long, unproductive gaps."""
+        from frc_rebuilt.rl.cycle_v2 import CyclePhase
+
+        stats = slot.cycle_v2_stats
+        now = round(slot.clock_s, 3)
+        if not stats["cleared_trench"] and step.phase is not CyclePhase.LEAVE:
+            stats["cleared_trench"] = True
+            stats["clear_s"] = now
+        held = int(step.qualified_load)
+        stats["new_held"] = held
+        gained = held > stats["peak_new_held"]
+        if gained:
+            stats["peak_new_held"] = held
+        if held and stats["first_pickup_s"] is None:
+            stats["first_pickup_s"] = now
+        if not stats["cleared_trench"]:
+            return 0.
+        wall = abs(x) > 3.5
+        if wall:
+            stats["side_wall_s"] = round(stats["side_wall_s"] + .1, 3)
+        if not self.cfg.sustained_collection:
+            return 0.
+
+        if held >= 15 and stats["first_15_s"] is None:
+            stats["first_15_s"] = now
+        if gained:
+            stats["last_peak_s"] = now
+        # Two seconds after clearing or beating the previous peak. Spills
+        # and re-entry do not restart this grace period.
+        last = stats["last_peak_s"] if stats["last_peak_s"] is not None else stats["clear_s"]
+        if now <= last + 2. or len(slot.controller.magazine) >= self.cfg.cycle_v2_chamber_capacity:
+            return 0.
+        stats["idle_collect_s"] = round(stats["idle_collect_s"] + .1, 3)
+        if wall:
+            stats["wall_idle_s"] = round(stats["wall_idle_s"] + .1, 3)
+        return -.04 if wall else -.02
+
     def _cycle_v2_skill_succeeded(self, slot: EnvSlot, milestones, x: float = 0.0) -> bool:
-        if not self.cfg.cycle_v2_skill_terminate:
+        if not self.cfg.cycle_v2_skill_terminate or self.cfg.sustained_collection:
             return False
         # BANK LANE = CONVERSION lane (2026-07-25).  Measured defect: the bank
         # lane taught "send balls home" and stopped there -- across 745 bank
@@ -2835,6 +3068,7 @@ class VecCompetitionEnv:
                 )
             ),
             "collect": Milestone.TARGET_LOAD,
+            "trench_collect": Milestone.TARGET_LOAD,
             "return": Milestone.CYCLE_SCORED,
         }.get(slot.cycle_v2_mode)
         succeeded = wanted is not None and any(
@@ -2866,18 +3100,11 @@ class VecCompetitionEnv:
         return left_home and not self._cycle_v2_is_ramp_crossing(x)
 
     def reset_slots(self, indices) -> dict[str, np.ndarray]:
-        """Force-reset a SUBSET of envs mid-run (prefix-takeover curriculum no-progress
-        reset) and RETURN a fresh full observation batch that the caller MUST adopt as
-        its next obs -- otherwise a reset env's next action is computed from stale
-        pre-reset state (Turn 18). The CALLER must first mark the final candidate
-        transition done/truncated so a 3-step n-step never bootstraps across the
-        discontinuity into the next champion-generated prefix (Turns 16-18). Indices are
-        the settle renders (like the normal auto-reset) so cameras refresh. Invalid
-        indices FAIL FAST (IndexError) rather than being silently dropped -- a silently
-        ignored curriculum index could leave a suffix running while the caller believes
-        it reset to PREFIX (Turn 20); valid duplicates are de-duplicated. Batch all
-        simultaneous resets in ONE call so the shared-scene settle advances untouched
-        envs only once."""
+        """Reset selected slots and return fresh observations for the whole batch.
+
+        End each affected replay chain before calling this and use the returned
+        frames for the next action. Validate every index before mutating any slot.
+        """
         req = [int(i) for i in indices]
         bad = sorted({i for i in req if not (0 <= i < self.cfg.num_envs)})
         if bad:
@@ -2888,31 +3115,52 @@ class VecCompetitionEnv:
         for i in idx:
             self._reset_slot(self.slots[i])
         if idx:
-            self.sim.step(render=bool(self.cameras))  # render so camera products refresh
-            # the shared PhysX settle advances EVERY untouched env one physics tick
-            # without advancing its logical clock_s -> hidden time. Track it so the
-            # caller can hard-stop an episode that accrues > ~0.5 s of it (Turn 20).
-            settle_s = 1.0 / 60.0
-            # whole-run diagnostic total (Turn 22): NOT a stop trigger -- the 0.5 s
-            # hard-stop is per untouched EPISODE via slot.forced_reset_settle_s below.
-            self._forced_reset_settle_total_s = getattr(self, "_forced_reset_settle_total_s", 0.0) + settle_s
+            # Explicit resets occur outside step(). Rendering without a
+            # physics tick leaves the old camera transform in Isaac 5.1.
+            step_frame(self.sim, render=bool(self.cameras))
+            settle_s = 1. / 60.
+            self._forced_reset_settle_total_s = getattr(self, "_forced_reset_settle_total_s", 0.) + settle_s
             reset = set(idx)
             for j, slot in enumerate(self.slots):
                 if j not in reset:
-                    slot.forced_reset_settle_s = getattr(slot, "forced_reset_settle_s", 0.0) + settle_s
+                    slot.forced_reset_settle_s = getattr(slot, "forced_reset_settle_s", 0.) + settle_s
         return self._observe(None)
 
     # -- stepping ----------------------------------------------------------
+    def _action_frame(self, *, render: bool) -> None:
+        """Publish transforms for the rendered frame, keeping all PhysX substeps.
+
+        All feedback in the control loop is read from the live physics views.
+        The scene graph is only consumed at render time. Avoid broadcasting
+        hundreds of USD edits per field on every intervening substep.
+        """
+        if self.cfg.defer_usd:
+            ctx = self.sim.get_physics_context()
+            if not hasattr(self, "_original_sync"):
+                self._original_sync = ctx.get_physx_update_transformations_settings()[:2]
+            ctx.set_physx_update_transformations_settings(
+                update_to_usd=render, update_velocities_to_usd=False,
+            )
+        step_frame(self.sim, render=render)
+
     def step(self, actions: np.ndarray) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, dict]:
-        """Advance one policy step (six 60 Hz physics steps) for every env."""
+        """Advance one policy step (six 60 Hz frames, 24 physics steps) for every env."""
         cfg = self.cfg
         decoded = decode_policy_actions(actions, self.spec)
         dones = np.zeros(cfg.num_envs, dtype=bool)
         rewards = np.zeros(cfg.num_envs, dtype=np.float32)
+        # Every policy action spans several controller ticks. Drain all muzzle
+        # and HUB events, including those before the final camera render.
+        blue_scores = [[] for _ in self.slots]
+        ferry_landings = [set() for _ in self.slots]
+        released_load = [0 for _ in self.slots]
 
         if cfg.stagec_v2:
             for slot in self.slots:
                 self._pin_cycle_v2_reserve(slot)
+                slot.match_ferry_fired_this_step = set()
+                slot.match_ferry_landed_this_step = ferry_landings[slot.index]
+                slot.match_scored_this_step = blue_scores[slot.index]
                 # Edge-triggered dump telemetry belongs to exactly one policy
                 # transition.  Persistent dump state remains in slot.dumping.
                 slot.dump_started_this_step = False
@@ -2922,15 +3170,11 @@ class VecCompetitionEnv:
                 slot.dump_start_mode = None
                 slot.dump_remaining_count = 0
 
-        last_k = self.spec.physics_steps_per_action - 1
-        for k in range(self.spec.physics_steps_per_action):
-            # the final physics step of the window is a full Kit update so the
-            # camera render products are fed exactly once per policy step
-            self.sim.step(render=bool(self.cameras) and k == last_k)
-            # 30 Hz control at k=0,2,4 so the LAST tick precedes the k=last
-            # camera render -> the stored frame reflects THIS step's fuel
-            # teleports (intake/hub captures, shot spawns), aligned with the
-            # proprio/reward the same step already counts (audit finding).
+        # Sample contacts and issue control at frames 0, 2, 4. Keep the
+        # final frame for refreshing all camera poses, including any new
+        # episodes. Every field advances exactly six frames per action.
+        for k in range(self.spec.frames_per_action - 1):
+            self._action_frame(render=False)
             if k % 2 == 0:
                 for slot in self.slots:
                     i = slot.index
@@ -2960,22 +3204,20 @@ class VecCompetitionEnv:
                         # in A/B so its Stage-C output is arbitrary. Refuse a deploy
                         # while still under the trench; the policy may extend only
                         # after driving clear. Mirrors the real robot (audit).
-                        if want_extend and _under_trench_roof(controller):
+                        if want_extend and getattr(cfg, "match_contacts", False):
+                            from frc_rebuilt.rl.match_contacts import folding_required
+                            xy, _ = controller.chassis_pose()
+                            velocity, _ = controller.chassis_velocity()
+                            want_extend = not folding_required(*map(float, xy[:2]), *map(float, velocity[:2]))
+                        elif want_extend and _under_trench_roof(controller):
                             want_extend = False
                         controller.set_storage_extended(want_extend)
                     controller.step_mechanisms(dt_s=2.0 / 60.0)
-                    intake_substeps = (
-                        int(cfg.cycle_v2_intake_substeps)
-                        if cfg.stagec_v2
-                        else 1
+                    controller.step_intake(
+                        slot.fuel,
+                        set(slot.router.pending) | set(slot.cycle_v2_reserved_ids),
+                        dt_s=1.0 / 30.0,
                     )
-                    for _ in range(intake_substeps):
-                        controller.step_intake(
-                            slot.fuel,
-                            set(slot.router.pending)
-                            | set(slot.cycle_v2_reserved_ids),
-                            dt_s=2.0 / 60.0,
-                        )
                     if (
                         cfg.stage_d
                         and slot.stage_d_first_inactive is None
@@ -2986,16 +3228,27 @@ class VecCompetitionEnv:
                         # The decision is needed at t=30 s, so it always lands
                         # in time; router eligibility then follows the official
                         # shift schedule at sensor time.
-                        slot.stage_d_first_inactive = _stage_d.decide_first_inactive(
-                            cfg.stage_d_first_inactive,
-                            blue_auto_fuel=int(slot.router.scored["blue"]),
-                            episode_seed=slot.stage_d_episode_seed,
-                            synthetic_red_auto=cfg.stage_d_synthetic_red_auto,
-                        )
+                        if self.shared_field and i:
+                            # The first robot has already advanced the shared
+                            # sensor. Reuse its pre-sensor AUTO result.
+                            slot.stage_d_first_inactive = self.slots[0].stage_d_first_inactive
+                        else:
+                            slot.stage_d_first_inactive = _stage_d.decide_first_inactive(
+                                cfg.stage_d_first_inactive,
+                                blue_auto_fuel=int(slot.router.scored["blue"]),
+                                episode_seed=slot.stage_d_episode_seed,
+                                synthetic_red_auto=cfg.stage_d_synthetic_red_auto,
+                            )
                         slot.router.match_first_inactive = (
                             slot.stage_d_first_inactive
                         )
-                    slot.router.step(slot.clock_s)
+                    if not self.shared_field or i == 0:
+                        if getattr(cfg, "match_contacts", False):
+                            held_before = frozenset(slot.router.pending) | slot.cycle_v2_reserved_ids
+                        slot.router.step(slot.clock_s)
+                        if getattr(cfg, "match_contacts", False):
+                            from frc_rebuilt.rl.match_contacts import check_bounds
+                            check_bounds(slot, slot.router._previous_positions, held_before)
                     sm = controller.state_machine
                     sm.set_continuous(False)
                     # Illegal fire is ALWAYS a no-op that keeps the chassis DRIVING.
@@ -3036,8 +3289,13 @@ class VecCompetitionEnv:
                         # in LEAVE/COLLECT/RETURN -- every phase but SCORE, where a
                         # live hub means we want to shoot, not ferry.
                         ferry_phase = ferry_phase or (v2_phase_name != "score")
+                    deadline_guard = cfg.stage_d and cfg.stage_d_score_deadline_guard
                     stage_d_fire_ok = True
-                    if (
+                    if deadline_guard:
+                        stage_d_fire_ok = _stage_d.blue_score_window_open(
+                            slot.clock_s, slot.stage_d_first_inactive
+                        )
+                    elif (
                         cfg.stage_d
                         and cfg.stage_d_mask_ineligible_fire
                         and cfg.stagec_v2
@@ -3052,12 +3310,8 @@ class VecCompetitionEnv:
                         stage_d_fire_ok = _stage_d.blue_hub_eligible(
                             slot.clock_s, slot.stage_d_first_inactive
                         )
-                        if (
-                            not stage_d_fire_ok
-                            and bool(decoded.shoot_blue[i])
-                            and aim_ok
-                        ):
-                            slot.stage_d_masked_fires += 1
+                    if not stage_d_fire_ok and bool(decoded.shoot_blue[i]) and aim_ok:
+                        slot.stage_d_masked_fires += 1
                     shoot_ok = (
                         bool(decoded.shoot_blue[i])
                         and aim_ok
@@ -3066,7 +3320,7 @@ class VecCompetitionEnv:
                     )
                     if (
                         cfg.stage_d_ferry_blackout_only
-                        and bool(getattr(slot.cycle_v2, "latched", False))
+                        and (cfg.match_ferry or bool(getattr(slot.cycle_v2, "latched", False)))
                         and ferry_valid
                         and bool(decoded.ferry[i])
                         and not getattr(slot, "dumping", False)
@@ -3168,7 +3422,6 @@ class VecCompetitionEnv:
                         dump_mode=slot.dump_mode,
                     )
                     if ferry_ok and not shoot_ok and not slot.dumping:
-                        slot.ferry_fires = getattr(slot, "ferry_fires", 0) + 1
                         if cfg.stage_d:
                             # wave-6 fix: record the ferry AIM TARGET here (a
                             # free dict read from the solver that already ran
@@ -3192,6 +3445,7 @@ class VecCompetitionEnv:
                                 slot.clock_s, slot.stage_d_first_inactive
                             ):
                                 slot.active_ferry_this_step = True
+                    ending_dump = False
                     if cfg.dump_on_press and (
                         fire_mode == "score"
                         or (
@@ -3218,6 +3472,7 @@ class VecCompetitionEnv:
                             slot.dump_started_this_step = True
                             slot.dump_start_ids = tuple(int(x) for x in controller.magazine)
                             slot.dump_start_mode = str(fire_mode)
+                            slot.custody.launches.begin_dump(fire_mode, slot.dump_start_ids)
                         if slot.dumping:
                             slot.dump_ticks = getattr(slot, "dump_ticks", 0) + 1
                             # Legality is MODE-SPECIFIC.  A valid ferry must never
@@ -3242,13 +3497,17 @@ class VecCompetitionEnv:
                                 slot.dump_lost_aim_ticks
                                 > lost_aim_grace
                             )
-                            if dump_empty or dump_timed_out or dump_lost:
+                            # A press may have been legal before auto-alignment.
+                            # Stop without the tilt/aim grace period so the
+                            # normal dump-abort and launch ledger path runs.
+                            deadline_passed = (
+                                deadline_guard and slot.dump_mode == "score"
+                                and not stage_d_fire_ok
+                            )
+                            if dump_empty or dump_timed_out or dump_lost or deadline_passed:
                                 slot.dumping = False
                                 slot.dump_remaining_count = len(controller.magazine)
-                                if dump_empty:
-                                    slot.dump_completed_this_step = True
-                                else:
-                                    slot.dump_aborted_this_step = True
+                                ending_dump = True
                         firing = bool(slot.dumping)
                         if firing:
                             fire_mode = slot.dump_mode        # keep aiming the same way
@@ -3262,7 +3521,14 @@ class VecCompetitionEnv:
                         # ONE-CLICK SINGLE (default): one legal press latches ONE ball;
                         # holding re-queues -> cooldown-rate rapid fire. Firing auto-stops
                         # the drive so the shooter can auto-align ("one button" scoring).
-                        if fire:
+                        if deadline_guard and not stage_d_fire_ok and fire_mode == "score":
+                            sm.finish_single()
+                        if cfg.match_ferry and fire_mode == "ferry":
+                            # No single-shot queue or full-hopper commitment. Release
+                            # and HUB reactivation both brake the feeder next tick.
+                            sm.finish_single()
+                            sm.set_continuous(fire)
+                        elif fire:
                             sm.request_single()
                         sm.set_emergency_stop(False)
                         sm.auto_align = fire
@@ -3294,7 +3560,7 @@ class VecCompetitionEnv:
                             keyboard_scale=not _fs,
                             speed_scale=_sc,
                         )
-                    controller.update(
+                    status = controller.update(
                         slot.fuel,
                         now_s=slot.clock_s,
                         alliance="blue",
@@ -3302,18 +3568,62 @@ class VecCompetitionEnv:
                         allow_drive=not moving,
                         fire_mode=fire_mode,
                     )
+                    slot.ferry_fires += status["fired_modes"].count("ferry")
+                    cust = slot.custody
+                    if self.shared_field:
+                        self._resolve_recaptures(slot, status["fired_indices"])
+                    events = slot.router.score_events
+                    sensor_events = events[cust.score_events_seen:]
+                    passes = ()
+                    if cfg.match_ferry:
+                        # Preserve the router's raw counts and close the flight at
+                        # the sensor. A pass from neutral can never earn a HUB score,
+                        # even if the HUB has reactivated between release and entry.
+                        slot.match_ferry_fired_this_step.update(
+                            idx for idx, mode in zip(status["fired_indices"], status["fired_modes"], strict=True)
+                            if mode == "ferry"
+                        )
+                        if sensor_events:
+                            passes = cust.launches.ferry | slot.match_ferry_fired_this_step
+                    scores, landed, load = cust.launches.observe(
+                        status,
+                        magazine=controller.magazine,
+                        pending=slot.router.pending,
+                        positions=slot.router._previous_positions,
+                        events=sensor_events,
+                        allow_ferry=cfg.match_ferry or (
+                            cfg.stage_d and cfg.stage_d_ferry
+                            and bool(getattr(slot.cycle_v2, "latched", False))
+                            and not _stage_d.blue_hub_eligible(
+                                slot.clock_s, slot.stage_d_first_inactive
+                            )
+                        ),
+                        board_y=(-FERRY_HUB_BLOCK_Y_M[1] if cfg.match_ferry else float(cfg.stage_d_owncourt_board_y)),
+                    )
+                    cust.score_events_seen = len(events)
+                    if passes:
+                        scores = [idx for idx in scores if idx not in passes]
+                    blue_scores[i].extend(scores)
+                    ferry_landings[i].update(landed)
+                    released_load[i] = max(released_load[i], load)
+                    if ending_dump:
+                        unlaunched = len(cust.launches.dump_remaining)
+                        verified = cust.launches.finish_dump()
+                        if verified and not controller.magazine:
+                            slot.dump_completed_this_step = True
+                        else:
+                            slot.dump_aborted_this_step = True
+                            slot.dump_remaining_count = max(
+                                slot.dump_remaining_count, unlaunched
+                            )
 
-        from frc_rebuilt.rl.custody import collect_custody, score_custody
         info: dict[str, Any] = {"reward_components": []}
         for slot in self.slots:
             i = slot.index
             cust = slot.custody
-            # score custody: credit each newly-scored blue ball by its index (first=full,
-            # repeat=rho). Consumes the router's per-ball score_events since the last step;
-            # the event list is appended in lockstep with scored++ so counts stay consistent.
-            events = slot.router.score_events
-            new_blue = [idx for (al, idx) in events[cust.score_events_seen:] if al == "blue"]
-            cust.score_events_seen = len(events)
+            # The router retains the official total. Learning credits only
+            # physical launches by this robot that reached the scoring sensor.
+            new_blue = blue_scores[i]
             custody_score = score_custody(
                 new_blue, cust, self.cfg.score_reward_weight, self.cfg.rho_score
             )
@@ -3325,7 +3635,7 @@ class VecCompetitionEnv:
             r_action = -self.cfg.action_penalty * float(np.square(actions[i, :3]).sum())
             pos, _ = slot.controller.chassis_pose()
             if cfg.stagec_v2:
-                from frc_rebuilt.rl.cycle_v2 import Milestone
+                from frc_rebuilt.rl.cycle_v2 import CyclePhase, Milestone
 
                 phase_before = slot.cycle_v2.phase
                 r_progress = self._cycle_v2_progress_reward(slot, phase_before, pos)
@@ -3354,6 +3664,7 @@ class VecCompetitionEnv:
                         )
                     )
                 )
+                entering = set(slot.controller.magazine) - slot.cycle_v2.prev_magazine
                 cycle_step = slot.cycle_v2.update(
                     slot.controller.magazine,
                     new_blue,
@@ -3392,12 +3703,11 @@ class VecCompetitionEnv:
                     slot.stage_d_deep_red_streak = 0
                     slot.stage_d_idle_spent = 0.0
                     slot.stage_d_idle_streak = 0
-                    slot.stage_d_live_dump_paid = False
-                    slot.stage_d_rescued = False
-                    slot.stage_d_arrival_paid = False
                     slot.cycle_v2_outer_rail_active = False
                     slot.cycle_v2_outer_rail_streak = 0
                 r_behavior = self._cycle_v2_delay_penalty(slot, cycle_step)
+                if slot.cycle_v2_mode == "trench_collect":
+                    r_behavior += self._record_trench_step(slot, cycle_step, float(pos[0]))
                 if slot.dump_aborted_this_step and slot.dump_mode == "score":
                     r_behavior -= min(
                         float(cfg.cycle_v2_partial_dump_penalty_cap),
@@ -3480,15 +3790,15 @@ class VecCompetitionEnv:
                     _ir = float(cfg.stage_d_owncourt_intake_reward)
                     _qim = int(cycle_step.qualified_load)
                     if _ir > 0.0 and owncourt_ready:
-                        _prev_qim = int(getattr(slot, "owncourt_prev_ent_in_mag", 0))
-                        _gain = _qim - _prev_qim
+                        _gain = cust.launches.owncourt_pickups(
+                            entering, slot.ferried_ids, cycle_step.qualified_ids
+                        )
                         if _gain > 0:
                             rewards[i] += _ir * _gain
                             stats["owncourt_intake_reward"] = (
                                 float(stats.get("owncourt_intake_reward", 0.0))
                                 + _ir * _gain
                             )
-                    slot.owncourt_prev_ent_in_mag = _qim
                     stats["owncourt_qual_in_mag"] = _qim
                 if cfg.stage_d:
                     n_full = int(cycle_step.full_score_events)
@@ -3545,19 +3855,17 @@ class VecCompetitionEnv:
                     _len = getattr(slot, "stage_d_lane_end_s", None)
                     stats["lane_t0"] = round(float(_lt0), 1) if _lt0 is not None else -1.0
                     stats["lane_end"] = round(float(_len), 1) if _len is not None else -1.0
-                    # SECTION 3: pay for STARTING a score dump with a real
-                    # load while the hub is live.  Once per episode.
+                    # Pay once on the first physical release of a loaded
+                    # score dump. A request alone may jam or be aborted.
                     _ldr = float(cfg.stage_d_live_dump_reward)
                     if (
                         _ldr > 0.0
                         # PHASE-GATED (was: only in the "live" lane, so it never
                         # fired in a full match).  Hub-live + real load are the
                         # real conditions; the lane was never the point.
-                        and slot.dump_started_this_step
-                        and slot.dump_start_mode == "score"
+                        and released_load[i] > 0
                         and not getattr(slot, "stage_d_live_dump_paid", False)
-                        and len(slot.controller.magazine)
-                        >= int(cfg.stage_d_live_dump_min_load)
+                        and released_load[i] >= int(cfg.stage_d_live_dump_min_load)
                         and _stage_d.blue_hub_eligible(
                             slot.clock_s, slot.stage_d_first_inactive
                         )
@@ -3661,9 +3969,6 @@ class VecCompetitionEnv:
                                     )
                         else:
                             slot.stage_d_idle_streak = 0
-                            slot.stage_d_live_dump_paid = False
-                            slot.stage_d_rescued = False
-                            slot.stage_d_arrival_paid = False
                 # FERRY repatriation shaping (STAGE-D1B): blackout-gated,
                 # custody-based, credited ONCE per ball.  A qualified ball
                 # ferried home keeps its +10 downstream score entitlement; this
@@ -3671,26 +3976,17 @@ class VecCompetitionEnv:
                 # INELIGIBLE (scoring is strictly better when it is live) and
                 # only in the trainable latched suffix.
                 if cfg.stage_d and cfg.stage_d_ferry:
-                    mag_now = {int(b) for b in slot.controller.magazine}
-                    prev_mag = getattr(slot, "ferry_prev_mag_ids", frozenset())
                     r_ferry = 0.0
                     latched = bool(getattr(slot.cycle_v2, "latched", False))
                     blue_elig = _stage_d.blue_hub_eligible(
                         slot.clock_s, slot.stage_d_first_inactive
                     )
-                    if latched and not blue_elig:
-                        # In the latched suffix during a blackout, scoring is
-                        # masked and dumps are score-only, so the ONLY way a
-                        # ball leaves the magazine is a ferry launch (the solver
-                        # refuses to ferry from own court -> one-way by physics).
-                        # Credit each distinct ball ONCE: a re-collected+
-                        # re-ferried ball is never paid twice, killing the
-                        # ping-pong exploit at the custody layer.
+                    if cfg.match_ferry or (latched and not blue_elig):
+                        # A spill, miss, HUB feed or airborne ferry cannot
+                        # stand in for a delivery to our court.
+                        newly = ferry_landings[i] - slot.ferried_ids
                         if cfg.stage_d_ferry_entitled_only:  # STAGE-D1F
-                            ent = {int(x) for x in slot.cycle_v2.qualified_ids}
-                            newly = ((prev_mag - mag_now) & ent) - slot.ferried_ids
-                        else:
-                            newly = (prev_mag - mag_now) - slot.ferried_ids
+                            newly.intersection_update(slot.cycle_v2.qualified_ids)
                         if newly:
                             slot.ferried_ids |= newly
                             n_new = len(newly)
@@ -3736,7 +4032,6 @@ class VecCompetitionEnv:
                             stats["active_ferry_presses"] = (
                                 int(stats.get("active_ferry_presses", 0)) + 1
                             )
-                    slot.ferry_prev_mag_ids = frozenset(mag_now)
                 if slot.dump_started_this_step and slot.dump_start_mode == "score":
                     stats["dump_attempts"] += 1
                 if slot.dump_completed_this_step and slot.dump_mode == "score":
@@ -3866,11 +4161,14 @@ class VecCompetitionEnv:
             self._consec_all_bad = 0
         info["unhealthy"] = [int(x) for x in np.flatnonzero(unhealthy)]
 
+        if self.shared_field and dones.any():
+            dones[:] = True
         # terminal episode stats, captured BEFORE auto-reset wipes the counters
         info["episode_stats"] = {
             int(slot.index): {
                 "scored": int(slot.router.scored["blue"]),
                 "collected": int(slot.controller.balls_collected),
+                "final_magazine": len(slot.controller.magazine),
                 "shots_fired": int(slot.controller.shots_fired),
                 # custody-bite telemetry (Turn 31 §6): fresh vs recycled credits
                 "fresh_score": int(slot.custody.fresh_score),
@@ -3935,8 +4233,9 @@ class VecCompetitionEnv:
             for slot in self.slots:
                 if dones[slot.index]:
                     self._reset_slot(slot)
-            # settle step; rendered so post-reset camera frames are fresh
-            self.sim.step(render=bool(self.cameras))
+        # A render-only update can publish fresh timestamps with the old
+        # robot pose in Isaac 5.1. Use the last physics frame of this action.
+        self._action_frame(render=bool(self.cameras))
         observations = self._observe(decoded)
         return observations, rewards, dones, info
 
@@ -3970,38 +4269,115 @@ class VecCompetitionEnv:
                 return float(_e)
         return float(fallback)
 
+    def _read_surround(self, n):
+        """Retry missing camera data at the same physics tick with matched RGB."""
+        import os
+        from frc_rebuilt.rl.camera import BlackRGBFrameError, EmptyDepthFrameError, log_empty_depth
+        from frc_rebuilt.rl.surround import read_surround_batch
+        pool = getattr(self, "fusion_pool", None)
+        fusion = {"executor":pool} if pool is not None else {}
+
+        def refresh(key, target):
+            # Keep all annotators attached. Mid-match prim deletion can
+            # invalidate the live articulation handles in Isaac 5.1.
+            sensor = self.cameras[key]
+            pause, resume = getattr(sensor,"pause",None), getattr(sensor,"resume",None)
+            if not callable(pause) or not callable(resume):
+                return False
+            print("SURROUND_RESUBSCRIBE", target, key, flush=True)
+            pause()
+            resume()
+            if float(self.sim.current_time) != target:
+                raise CameraFrameError("Camera callback refresh advanced physics")
+            return True
+
+        rgb_refreshed = False
+        for attempt in range(5):
+            try:
+                rgb = read_camera_batch(
+                    self.cameras, self.camera_names, self.camera_resolution, n, sim=self.sim
+                )
+            except BlackRGBFrameError as exc:
+                # A single dead view persisted through all five render flushes.
+                # Allow one callback reset for strict training only. Reread all
+                # sensors, including clocks, before accessing registered depth.
+                target = float(self.sim.current_time)
+                if (rgb_refreshed or len(exc.keys) != 1 or os.getenv("FRC_REQUIRE_VIEW_DEPTH") != "1"
+                        or not refresh(exc.keys[0],target)):
+                    raise
+                rgb_refreshed = True
+                print("SURROUND_RGB_RETRY", target, exc.keys[0], flush=True)
+                self.sim.render()
+                if float(self.sim.current_time) != target:
+                    raise CameraFrameError("RGB retry advanced physics") from exc
+                rgb = read_camera_batch(
+                    self.cameras, self.camera_names, self.camera_resolution, n, sim=self.sim
+                )
+            try:
+                return rgb, read_surround_batch(rgb, self.cameras, self.slots, **fusion)
+            except CameraFrameError as exc:
+                if attempt in (0, 4) and isinstance(exc, EmptyDepthFrameError):
+                    sky = log_empty_depth(self.cameras, self.camera_names, self.slots[exc.camera_key[0]],
+                                          rgb, exc.camera_key, attempt,
+                                          template_digest=getattr(self,"team_template_sha256",None)
+                                          if self.shared_field else None)
+                    if attempt == 4 and sky:
+                        print("SURROUND_CLEAR_SKY", exc.camera_key, flush=True)
+                        return rgb, read_surround_batch(rgb, self.cameras, self.slots,
+                                                        sky_key=exc.camera_key, **fusion)
+                if attempt == 4:
+                    raise
+                target = float(self.sim.current_time)
+                if attempt == 2:
+                    if not isinstance(exc, EmptyDepthFrameError) or not refresh(exc.camera_key,target):
+                        raise
+                print("SURROUND_RETRY", target, attempt+1, str(exc), flush=True)
+                self.sim.render()
+                if float(self.sim.current_time) != target:
+                    raise CameraFrameError("Depth retry advanced physics") from exc
+
     def _observe(self, decoded) -> dict[str, np.ndarray]:
         n = self.cfg.num_envs
         obs: dict[str, np.ndarray] = {}
         if self.cameras:
-            w, h = self.camera_resolution
-            frames = np.zeros((n, len(self.camera_names), h, w, 3), np.uint8)
-            for (i, name), camera in self.cameras.items():
-                rgba = np.asarray(camera.get_rgba())
-                if rgba.size and rgba.ndim == 3:
-                    frames[i, self.camera_names.index(name)] = rgba[..., :3]
-            obs["rgb"] = frames
+            if self.cfg.surround_observation:
+                rgb, obs["surround"] = self._read_surround(n)
+                if not self.cfg.spatial_only:
+                    obs["rgb"] = rgb[:, :3].copy()
+            else:
+                obs["rgb"] = read_camera_batch(
+                    self.cameras, self.camera_names, self.camera_resolution, n, sim=self.sim
+                )
 
         proprio_dim = 30 if self.cfg.stagec_v2 else 22
         proprio = np.zeros((n, proprio_dim), np.float32)
-        privileged = np.zeros((n, 26), np.float32)
+        privileged = None if self.cfg.spatial_only else np.zeros((n, 26), np.float32)
         for slot in self.slots:
             i = slot.index
             controller = slot.controller
-            position, quat = controller.chassis_pose()
+            position, _ = controller.chassis_pose()
+            if getattr(self.cfg, "pickup_clearance", False):
+                from frc_rebuilt.rl.match_contacts import check_chassis_height
+                check_chassis_height(position[2], slot.index, slot.clock_s)
             yaw = controller.chassis_yaw()
             linear, yaw_rate = controller.chassis_velocity()
-            noise = self.rng.normal(0.0, self.cfg.proprio_noise_std, 4).astype(np.float32)
+            # Localization is independent of the RGB rig. Preserve the encoder's
+            # existing x/8, y/8, sin(yaw), cos(yaw) input convention.
+            pose = (position[0] / 8.0, position[1] / 8.0, math.sin(yaw), math.cos(yaw))
+            actor_pose = pose
+            if self.cfg.proprio_noise_std:
+                noise = self.rng.normal(0.0, self.cfg.proprio_noise_std, 4).astype(np.float32)
+                actor_pose = (
+                    pose[0] + noise[0] / 8.0, pose[1] + noise[1] / 8.0,
+                    pose[2] + noise[2] * 0.1, pose[3] + noise[3] * 0.1,
+                )
             mag = len(controller.magazine)
             state = controller.state_machine.state.value
             legacy_proprio = np.concatenate(
                 [
                     np.asarray(
                         [
-                            (position[0] + noise[0]) / 8.0,
-                            (position[1] + noise[1]) / 8.0,
-                            math.sin(yaw) + noise[2] * 0.1,
-                            math.cos(yaw) + noise[3] * 0.1,
+                            *actor_pose,
                             linear[0] / 4.0,
                             linear[1] / 4.0,
                             yaw_rate / 6.0,
@@ -4046,6 +4422,8 @@ class VecCompetitionEnv:
                 proprio[i] = np.concatenate([legacy_proprio, phase_features])
             else:
                 proprio[i] = legacy_proprio
+            if privileged is None:
+                continue
             # privileged (critic-only): true pose + nearest COLLECTIBLE-fuel
             # geometry. Exclude balls carried in the robot (captured_indices) and
             # hub-parked / out-of-field balls, so the critic sees the real nearest
@@ -4071,10 +4449,7 @@ class VecCompetitionEnv:
                 [
                     np.asarray(
                         [
-                            position[0] / 8.0,
-                            position[1] / 8.0,
-                            math.sin(yaw),
-                            math.cos(yaw),
+                            *pose,
                             linear[0] / 4.0,
                             linear[1] / 4.0,
                             yaw_rate / 6.0,
@@ -4098,11 +4473,18 @@ class VecCompetitionEnv:
                 ]
             )
         obs["proprio"] = proprio
-        obs["privileged"] = privileged
+        if privileged is not None:
+            obs["privileged"] = privileged
         return obs
 
     def close(self) -> None:
         try:
+            if hasattr(self, "_original_sync"):
+                transforms, velocities = self._original_sync
+                self.sim.get_physics_context().set_physx_update_transformations_settings(
+                    update_to_usd=transforms, update_velocities_to_usd=velocities,
+                )
+                del self._original_sync
             self.sim.stop()
         except Exception:
             pass

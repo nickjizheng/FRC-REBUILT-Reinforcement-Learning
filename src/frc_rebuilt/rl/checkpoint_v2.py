@@ -185,6 +185,37 @@ def _expanded_critic_state(
     return result
 
 
+def initialize_policy_only(
+    agent: Any,
+    payload: Mapping[str, Any],
+    *,
+    source_proprio_dim: int,
+) -> None:
+    """Copy only perception and policy into a newly constructed agent.
+
+    The caller validates provenance. Fresh critics, target, optimizers and
+    clocks stay at their constructor values when the dynamics have changed.
+    """
+    if agent.train_steps or any(getattr(agent, name).state for name in _OPTIMIZER_NAMES):
+        raise ValueError("policy transfer requires a fresh destination agent")
+    encoder = _state(payload, "encoder")
+    actor = _state(payload, "actor")
+    _check_keys_and_compatible_shapes(encoder, agent.encoder.state_dict(), "encoder")
+    if int(source_proprio_dim) == int(agent.cfg.proprio_dim):
+        _check_keys_and_compatible_shapes(actor, agent.actor.state_dict(), "actor")
+    else:
+        actor, _ = _expanded_actor_state(
+            actor, agent.actor.state_dict(),
+            legacy_proprio_dim=source_proprio_dim,
+            new_proprio_dim=agent.cfg.proprio_dim,
+        )
+    for module in (encoder, actor):
+        if not all(bool(torch.isfinite(value).all()) for value in module.values()):
+            raise ValueError("non-finite policy transfer weights")
+    agent.encoder.load_state_dict(encoder, strict=True)
+    agent.actor.load_state_dict(actor, strict=True)
+
+
 def load_legacy_checkpoint_into_v2(
     agent: Any,
     checkpoint: str | PathLike[str] | Mapping[str, Any],
@@ -282,4 +313,4 @@ def load_legacy_checkpoint_into_v2(
     )
 
 
-__all__ = ["V2CheckpointLoadReport", "load_legacy_checkpoint_into_v2"]
+__all__ = ["V2CheckpointLoadReport", "initialize_policy_only", "load_legacy_checkpoint_into_v2"]

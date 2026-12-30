@@ -25,7 +25,7 @@ Architecture (Option B - zero training-code risk):
 Run (from repo root, using Isaac Sim's bundled python):
     isaac-sim/python.bat scripts/rl/play_policy.py \
         --checkpoint runs/drqv2_stageB/final.pt \
-        --template   assets/rl/env_template_96.usd \
+        --template   assets/rl/env_template_contact.usd \
         --spawn-under-trench          # for a Stage-C trench-start demo
 """
 from __future__ import annotations
@@ -43,6 +43,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import numpy as np
+
+from frc_rebuilt.rl.camera import to_policy_frames
 
 from frc_rebuilt.rl.policy_v2 import (
     ACTION_POLICY,
@@ -140,26 +142,13 @@ class _MatchClockOverlay:
             self.ok = False
 
 
-def to_policy_frames(rgb: np.ndarray) -> np.ndarray:
-    """(N, C_cam, 360, 640, 3) uint8 -> (N, 9, 90, 160) uint8 (4x downsample).
-
-    Copied VERBATIM from scripts/rl/train_drqv2.py:to_policy_frames so the policy
-    sees byte-identical inputs to training. Do NOT "improve" this - the encoder
-    only works on this exact stride-4 decimation + channel-stack.
-    """
-    small = rgb[:, :, ::4, ::4, :]                        # (N, cams, 90, 160, 3)
-    n, cams, h, w, c = small.shape
-    return small.transpose(0, 1, 4, 2, 3).reshape(n, cams * c, h, w).copy()
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--checkpoint", required=True, help="path to a saved DrQV2Agent .pt")
     ap.add_argument(
         "--template",
-        default=str(PROJECT_ROOT / "assets/rl/env_template_96.usd"),
-        help="exported single-field USD template (local options: env_template.usd, "
-        "env_template_32.usd, env_template_96.usd)",
+        default=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"),
+        help="contact-physics USD exported by scripts/rl/export_env_template.py",
     )
     ap.add_argument("--episode-len-s", type=float, default=90.0)
     ap.add_argument(
@@ -272,9 +261,10 @@ def main() -> None:
 
     # ---- open the INTERACTIVE viewer (the entire GUI switch) --------------
     from isaacsim import SimulationApp
+    from frc_rebuilt.rl.camera import CAMERA_KIT_ARGS
 
     app = SimulationApp(
-        {"headless": False, "width": 1600, "height": 900, "multi_gpu": False}
+        {"headless": False, "width": 1600, "height": 900, "multi_gpu": False, "extra_args": list(CAMERA_KIT_ARGS)}
     )
     print("PLAY_APP_READY", app.is_running(), flush=True)
 

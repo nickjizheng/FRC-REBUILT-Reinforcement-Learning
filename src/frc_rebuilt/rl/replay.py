@@ -24,6 +24,9 @@ class Batch:
     next_obs: np.ndarray     # (B, C, H, W) uint8
     next_proprio: np.ndarray
     next_privileged: np.ndarray
+    # RETURN and COLLECT skill streams retain the Stage C mask even when
+    # FULL streams train ferry actions. Carry their origin through shuffles.
+    ferry_eligible: np.ndarray | None = None
 
 
 class ReplayRing:
@@ -37,10 +40,12 @@ class ReplayRing:
         n_step: int = 3,
         gamma: float = 0.99,
         seed: int = 0,
+        ferry_eligible: bool = True,
     ):
         self.capacity = int(capacity)
         self.n_step = int(n_step)
         self.gamma = float(gamma)
+        self.ferry_eligible = bool(ferry_eligible)
         self.rng = np.random.default_rng(seed)
         self.obs = np.zeros((capacity, *obs_shape), np.uint8)
         self.proprio = np.zeros((capacity, proprio_dim), np.float32)
@@ -105,6 +110,7 @@ class ReplayRing:
             next_obs=self.obs[next_idx],
             next_proprio=self.proprio[next_idx],
             next_privileged=self.privileged[next_idx],
+            ferry_eligible=np.full(batch_size, self.ferry_eligible, dtype=bool),
         )
 
 

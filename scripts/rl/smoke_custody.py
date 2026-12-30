@@ -35,7 +35,7 @@ def main() -> None:
 
         def run(rho: float):
             env = VecCompetitionEnv(VecEnvCfg(
-                num_envs=args.num_envs, template_usd=str(PROJECT_ROOT / "assets/rl/env_template_200.usd"),
+                num_envs=args.num_envs, template_usd=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"),
                 cameras=True, episode_len_s=90.0, preload_prob=0.0, seed=90101,
                 spawn_under_trench=True, lock_storage_extended=False, collect_reward_weight=0.3,
                 rho_score=rho, rho_collect=rho,

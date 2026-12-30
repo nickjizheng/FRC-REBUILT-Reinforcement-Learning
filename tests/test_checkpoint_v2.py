@@ -7,7 +7,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from frc_rebuilt.rl.checkpoint_v2 import load_legacy_checkpoint_into_v2
+from frc_rebuilt.rl.checkpoint_v2 import initialize_policy_only, load_legacy_checkpoint_into_v2
 from frc_rebuilt.rl.drqv2 import DrQConfig, DrQV2Agent
 
 
@@ -74,6 +74,28 @@ def _assert_other_tensors_equal(source: dict, loaded: dict, expanded_key: str) -
     for key in source:
         if key != expanded_key:
             torch.testing.assert_close(loaded[key], source[key], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [22, 30])
+def test_policy_transfer_does_not_inherit_critic_momentum_or_schedule(width):
+    source = _agent(width)
+    dest = _agent(30)
+    payload = _payload(source)
+    critic = deepcopy(dest.critic.state_dict())
+    initialize_policy_only(dest, payload, source_proprio_dim=width)
+    assert dest.train_steps == dest.explore_offset == dest.skipped_updates == 0
+    assert not any(opt.state for opt in (dest.encoder_opt, dest.actor_opt, dest.critic_opt))
+    for key, value in critic.items():
+        assert torch.equal(dest.critic.state_dict()[key], value)
+        assert torch.equal(dest.critic_target.state_dict()[key], value)
+    obs = torch.randint(0, 256, (2, 9, 48, 48), dtype=torch.uint8)
+    pro = torch.randn(2, 30)
+    with torch.no_grad():
+        before = source.actor(source.encoder(obs), pro[:, :width])
+        after = dest.actor(dest.encoder(obs), pro)
+    torch.testing.assert_close(before, after)
+    # Role-specific copies must not alias the source parameters.
+    assert next(dest.actor.parameters()).data_ptr() != next(source.actor.parameters()).data_ptr()
 
 
 def test_expands_inputs_shifts_privileged_and_starts_fresh_optimizers(tmp_path):

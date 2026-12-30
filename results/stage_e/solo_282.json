@@ -1,0 +1,79 @@
+{
+  "seed": 137300,
+  "label": "0131_train",
+  "slot": 0,
+  "kind": "train",
+  "controller": "neural_return_v5",
+  "layout": "official",
+  "contact": "v10",
+  "source_sha256": "fb188ad8796fbc9f006f3cd570449b2026ab8009f5f1ca574cadb8f3156eb761",
+  "ticks": 1600,
+  "hz": 10,
+  "score": 282,
+  "shots": 294,
+  "hub": 282,
+  "trips": [
+    {
+      "first_goal_s": 16.4,
+      "last_goal_s": 22.2,
+      "goals": 63,
+      "shots": 65,
+      "cumulative": 63
+    },
+    {
+      "first_goal_s": 57.9,
+      "last_goal_s": 61.2,
+      "goals": 61,
+      "shots": 63,
+      "cumulative": 124
+    },
+    {
+      "first_goal_s": 80.1,
+      "last_goal_s": 82.6,
+      "goals": 34,
+      "shots": 36,
+      "cumulative": 158
+    },
+    {
+      "first_goal_s": 107.9,
+      "last_goal_s": 110.5,
+      "goals": 52,
+      "shots": 53,
+      "cumulative": 210
+    },
+    {
+      "first_goal_s": 139.1,
+      "last_goal_s": 142.2,
+      "goals": 54,
+      "shots": 59,
+      "cumulative": 264
+    },
+    {
+      "first_goal_s": 158.9,
+      "last_goal_s": 159.8,
+      "goals": 18,
+      "shots": 18,
+      "cumulative": 282
+    }
+  ],
+  "full_fuel_track_saved": false,
+  "physics_rerun": {
+    "method": "Separate closed-loop run following the logged route, with steering corrections and a feeder targeting the original total. This replay has its own physical trajectories.",
+    "archive_sha256": "a0ce266e16de6044f6beb268e3ac319b77e35e1b6c0d75fc5c8daa724a35ba22",
+    "hub_entries": 282,
+    "shots": 292,
+    "score": 282,
+    "mean_position_error_m": 0.08660223907576076,
+    "within_25cm": 0.880625
+  },
+  "assets": {
+    "FRC-282-route-rerun.mp4": {
+      "bytes": 86746722,
+      "sha256": "a796b0f013c23bcb33f837a5771d541ac1eb6eea427ffe3240b2488ec181deca"
+    },
+    "FRC-282-telemetry.mp4": {
+      "bytes": 3684493,
+      "sha256": "7d7a7747fddd41070a2c89bc148d78563f9a3f44c26e72b8e173f30ce047b0b3"
+    }
+  }
+}

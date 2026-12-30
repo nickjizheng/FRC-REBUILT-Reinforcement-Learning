@@ -47,7 +47,7 @@ def main() -> None:
     ap.add_argument("--episodes", type=int, default=6)
     ap.add_argument("--num-envs", type=int, default=2)
     ap.add_argument("--episode-len-s", type=float, default=20.0)
-    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_32.usd"))
+    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"))
     ap.add_argument("--preload-prob", type=float, default=0.0,
                     help="fraction of episodes preloaded at a shooting pose; set 0.5 to match Stage-B training conditions")
     ap.add_argument("--spawn-under-trench", action="store_true",
@@ -87,8 +87,9 @@ def main() -> None:
         ap.error(f"Stage C v2 prefix checkpoint does not exist: {prefix_path}")
 
     from isaacsim import SimulationApp
+    from frc_rebuilt.rl.camera import CAMERA_KIT_ARGS
 
-    app = SimulationApp({"headless": True})
+    app = SimulationApp({"headless": True, "extra_args": list(CAMERA_KIT_ARGS)})
     try:
         from frc_rebuilt.rl.vec_env import VecCompetitionEnv, VecEnvCfg
 

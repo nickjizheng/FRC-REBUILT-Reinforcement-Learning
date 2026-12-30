@@ -22,9 +22,11 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import numpy as np
 
-from frc_rebuilt.competition_robot import CAMERA_RIG_REVISION
+from frc_rebuilt.competition_robot import CAMERA_RIG_REVISION, PHYSICS_CONTRACT
+from frc_rebuilt.rl.replay_v2 import CONTRACT_FIELD, ferry_eligible, replay_contract_tag
 from frc_rebuilt.rl.cycle_v2 import ROUTE_EFFICIENCY_REVISION, STAGE_D_REVISIONS
 from frc_rebuilt.rl import stage_d as _stage_d
+from frc_rebuilt.rl.camera import near_black_mask as _true_black_camera_mask
 from frc_rebuilt.rl.policy_v2 import (
     ACTION_POLICY,
     FIELD_STRATEGY,
@@ -46,19 +48,6 @@ PROPRIO_FEATURE_NAMES = (
     "target_load_over_60",
     "time_remaining",
 )
-
-
-def _true_black_camera_mask(rgb: np.ndarray) -> np.ndarray:
-    """Return an (env, camera) mask for genuinely blank rendered frames."""
-
-    rgb = np.asarray(rgb)
-    if rgb.ndim != 5 or rgb.shape[-1] < 3:
-        raise ValueError(
-            "camera batch must have shape (env, camera, height, width, channels)"
-        )
-    camera_mean = rgb[..., :3].mean(axis=(2, 3, 4))
-    camera_max = rgb[..., :3].max(axis=(2, 3, 4))
-    return (camera_mean <= 1.0) & (camera_max <= 2)
 
 
 def _parse_modes(text: str, num_envs: int) -> tuple[str, ...]:
@@ -86,7 +75,19 @@ def _validate_weight_metadata(
 ) -> dict:
     meta = blob.get("stagec_v2")
     validate_composite_metadata(meta, prefix_sha256)
+    modes = _parse_modes(args.reset_modes, args.num_envs)
+    offset = args.collector_id * args.num_envs
+    declared_modes = tuple(blob.get("stream_groups", ()))[offset:offset + args.num_envs]
+    if declared_modes != modes:
+        raise ValueError(f"collector reset modes {modes} differ from learner streams {declared_modes}")
+    for mode in modes:
+        if "stage_d_ferry" not in meta or bool(args.stage_d_ferry) != (
+            bool(meta["stage_d_ferry"]) and ferry_eligible(mode)
+        ):
+            raise ValueError(f"weight metadata mismatch for stage_d_ferry in mode {mode}")
     expected = {
+        "physics_contract": PHYSICS_CONTRACT,
+        "intake_during_return": bool(args.intake_during_return),
         "schema_version": SCHEMA_VERSION,
         "proprio_dim": int(proprio_dim),
         "legacy_proprio_dim": LEGACY_PROPRIO_DIM,
@@ -191,7 +192,7 @@ def main() -> None:
         required=True,
         help="frozen legacy 22-proprio checkpoint used for the protected first cycle",
     )
-    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_200.usd"))
+    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"))
     ap.add_argument("--camera-rig-revision", required=True)
     ap.add_argument("--template-sha256", required=True)
     ap.add_argument("--train-encoder", action="store_true")
@@ -476,8 +477,9 @@ def main() -> None:
     prefix_sha256 = _sha256_file(prefix_path)
 
     from isaacsim import SimulationApp
+    from frc_rebuilt.rl.camera import CAMERA_KIT_ARGS
 
-    app = SimulationApp({"headless": True})
+    app = SimulationApp({"headless": True, "extra_args": list(CAMERA_KIT_ARGS)})
     try:
         import torch
 
@@ -668,16 +670,7 @@ def main() -> None:
         n = args.num_envs
         obs, _, _, _ = env.step(np.zeros((n, 7), np.float32))
         frames = D.to_policy_frames(obs["rgb"])
-        startup_mean = obs["rgb"].mean(axis=(2, 3, 4))
-        startup_max = obs["rgb"].max(axis=(2, 3, 4))
-        startup_black = _true_black_camera_mask(obs["rgb"])
-        if bool(startup_black.any()):
-            bad = np.argwhere(startup_black).tolist()
-            raise RuntimeError(
-                "collector camera produced truly black startup frames: "
-                f"views={bad} means={startup_mean.round(2).tolist()} "
-                f"max={startup_max.tolist()}"
-            )
+        # VecCompetitionEnv rejects invalid readbacks before they can enter replay.
         cfg = DrQConfig(
             frame_channels=frames.shape[1],
             frame_h=frames.shape[2],
@@ -707,15 +700,20 @@ def main() -> None:
                 break
             time.sleep(1.0)
         loaded_step = -1
+        contract_tag = None
 
         def maybe_reload() -> None:
-            nonlocal loaded_step
+            nonlocal loaded_step, contract_tag
             got = D.latest_weights(wdir)
             if not got or got[1] == loaded_step:
                 return
             path, step = got
             blob = torch.load(path, map_location=agent.device)
-            _validate_weight_metadata(blob, args, cfg.proprio_dim, prefix_sha256)
+            meta = _validate_weight_metadata(blob, args, cfg.proprio_dim, prefix_sha256)
+            new_tag = replay_contract_tag(meta)
+            if contract_tag is not None and not np.array_equal(new_tag, contract_tag):
+                raise ValueError("live policy replacement changed the replay contract")
+            contract_tag = new_tag
             agent.encoder.load_state_dict(blob["encoder"], strict=True)
             agent.actor.load_state_dict(blob["actor"], strict=True)
             agent.train_steps = int(blob["train_steps"])
@@ -752,13 +750,6 @@ def main() -> None:
         ep_score = np.zeros(n, np.float32)
         ep_collect = np.zeros(n, np.float32)
         episode_seq = np.zeros(n, np.int64)
-        # Track each (environment, camera) independently.  The previous single
-        # global streak killed a whole collector whenever any legitimate
-        # low-variance wall/floor view persisted for ten steps.
-        black_streak = np.zeros(
-            (n, int(obs["rgb"].shape[1])),
-            dtype=np.int32,
-        )
 
         while time.time() < deadline:
             candidate_actions = agent.act(
@@ -806,20 +797,6 @@ def main() -> None:
             )
             next_obs, rewards, dones, info = env.step(actions)
             next_frames = D.to_policy_frames(next_obs["rgb"])
-            camera_mean = next_obs["rgb"].mean(axis=(2, 3, 4))
-            camera_max = next_obs["rgb"].max(axis=(2, 3, 4))
-            truly_black = _true_black_camera_mask(next_obs["rgb"])
-            black_streak = np.where(
-                truly_black, black_streak + 1, 0
-            ).astype(np.int32)
-            if bool((black_streak >= 10).any()):
-                bad = np.argwhere(black_streak >= 10).tolist()
-                raise RuntimeError(
-                    "collector cameras truly black for 10 consecutive steps: "
-                    f"views={bad} streaks={black_streak.tolist()} "
-                    f"means={camera_mean.round(2).tolist()} "
-                    f"max={camera_max.tolist()}"
-                )
 
             buf["obs"].append(frames)
             buf["proprio"].append(obs["proprio"].copy())
@@ -847,6 +824,8 @@ def main() -> None:
                             "mean" if args.deterministic_suffix else "explore"
                         ),
                         "policy_train_steps": int(agent.train_steps),
+                        "physics_contract": PHYSICS_CONTRACT,
+                        "stage_d_ferry": bool(args.stage_d_ferry),
                     }
                 )
                 pending_eps.append(terminal)
@@ -898,6 +877,7 @@ def main() -> None:
                 maybe_reload()
             if len(buf["reward"]) >= args.chunk_steps:
                 arrays = {key: np.stack(buf[key], axis=1) for key in D.FIELD_KEYS}
+                arrays[CONTRACT_FIELD] = contract_tag
                 D.write_chunk(cdir, seq, arrays, pending_eps)
                 seq += 1
                 for values in buf.values():

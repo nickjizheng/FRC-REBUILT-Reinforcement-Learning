@@ -17,25 +17,30 @@ os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-OUT = PROJECT_ROOT / "assets" / "rl" / "env_template.usd"
+# Leave both archived contact templates intact.
+OUT = PROJECT_ROOT / "assets" / "rl" / "env_template_contact_v8.usd"
 
 
 def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--max-fuel", type=int, default=456)
+    parser.add_argument("--max-fuel", type=int, default=504)
     parser.add_argument("--out", type=Path, default=OUT)
     args = parser.parse_args()
 
     from isaacsim import SimulationApp
 
+    sys.argv = sys.argv[:1]
     app = SimulationApp({"headless": True})
     report: dict[str, object] = {"out": str(args.out), "max_fuel": args.max_fuel}
     try:
         import omni.usd
 
         from frc_rebuilt.isaac_scene import SceneBuilder
+        from frc_rebuilt.rollers import ROLLERS
+        from frc_rebuilt.competition_robot import CAMERA_PRIM_PATHS, CHASSIS_COM_M, ROBOT_ROOT_PATH
+        from frc_rebuilt.net_suspension import SUPPORTS
 
         ctx = omni.usd.get_context()
         ctx.new_stage()
@@ -43,7 +48,7 @@ def main() -> None:
         stats = SceneBuilder(stage, max_fuel=args.max_fuel, articulated_robot=True).build()
         report["build_stats"] = {
             k: stats[k]
-            for k in ("fuel_bodies", "robot_visual_triangles", "robot_chassis_colliders")
+            for k in ("fuel_bodies", "robot_visual_triangles", "robot_chassis_colliders", "physics_contract", "powered_rollers", "first_welded_field", "visible_triangles", "static_collision_triangles", "robot_camera_rig_revision")
             if k in stats
         }
 
@@ -79,21 +84,44 @@ def main() -> None:
             p for p in prims
             if p.GetName().startswith("Fuel_") and p.HasAPI(UsdPhysics.RigidBodyAPI)
         ]
+        joints = {p.GetName() for p in prims if p.IsA(UsdPhysics.RevoluteJoint)}
+        missing_motors = sorted(({r.joint for r in ROLLERS} | {"hood_pitch", "bed_tilt"}) - joints)
+        suspension = {p.GetName() for p in prims if p.IsA(UsdPhysics.PrismaticJoint)}
+        if "throat_gate" not in suspension:
+            missing_motors.append("throat_gate")
+        missing_supports = sorted({s.name for s in SUPPORTS} - suspension)
         report["verify"] = {
+            "missing_net_supports": missing_supports,
+            "missing_actuators": missing_motors,
             "total_prims": len(prims),
             "articulation_roots": articulations,
             "camera_count": len(cameras),
             "camera_paths": cameras,
             "fuel_rigid_bodies": len(fuel),
         }
-        ok = bool(articulations) and len(cameras) >= 2 and len(fuel) >= 1
+        chassis = vstage.GetPrimAtPath(ROBOT_ROOT_PATH + "/chassis")
+        com = UsdPhysics.MassAPI(chassis).GetCenterOfMassAttr().Get()
+        rails = [p for p in prims if p.GetName().startswith("Lip_")
+                 and p.HasAPI(UsdPhysics.CollisionAPI) and p.GetParent().GetParent() == chassis]
+        report["verify"].update(underbody_rails=len(rails), chassis_com=list(com))
+        ok = (len(rails) == 4 and all(abs(a-b) < 1e-6 for a,b in zip(com, CHASSIS_COM_M))
+              and len(articulations) == 1 and set(cameras) == set(CAMERA_PRIM_PATHS.values())
+              and not missing_motors and not missing_supports
+              and len(fuel) == stats["fuel_bodies"] == args.max_fuel)
         report["verify"]["reload_ok"] = ok
         print("VERIFY " + json.dumps(report["verify"], indent=2), flush=True)
         print("EXPORT_TEMPLATE_DONE " + ("OK" if ok else "INCOMPLETE"), flush=True)
 
-        (args.out.parent / "env_template_report.json").write_text(
+        args.out.with_suffix(".report.json").write_text(
             json.dumps(report, indent=2), encoding="utf-8"
         )
+        if not ok:
+            raise RuntimeError(f"Template reload failed: {report['verify']}")
+    except Exception as exc:
+        print(f"EXPORT_TEMPLATE_FAILED {exc!r}", flush=True)
+        import omni.kit.app
+        omni.kit.app.get_app().post_quit(1)
+        raise
     finally:
         app.close()
 

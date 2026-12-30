@@ -1,6 +1,6 @@
 """Static field occupancy map + A* path planner (implementation phase D4).
 
-Builds a 2-D occupancy grid from the exact extracted field colliders so the
+Builds a 2-D occupancy grid from the selected field's static geometry so the
 drive-to-shoot planner never routes a straight line through structures.  Only
 static structural colliders that intersect the chassis height band become
 obstacles; the floor and the traversable BUMPS/TRENCHES are excluded (the plan
@@ -19,6 +19,8 @@ from typing import Any
 
 import numpy as np
 
+from frc_rebuilt.official_field import active_cache, obstacle_rects
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FIELD_DIR = PROJECT_ROOT / "assets" / "fresh_frc" / "field"
 
@@ -32,6 +34,10 @@ ROBOT_FOOTPRINT_RADIUS_M = 0.52  # ~circumscribed legacy footprint (real clearan
 
 def _obstacle_rects() -> list[tuple[float, float, float, float]]:
     """World-XY (Isaac) axis-aligned rectangles of static structural colliders."""
+    cache = active_cache()
+    if cache is not None:
+        return obstacle_rects(cache)
+
     from frc_rebuilt.isaac_scene import box_triangles, unity_to_usd
 
     colliders = json.loads((FIELD_DIR / "colliders.json").read_text(encoding="utf-8"))
@@ -82,14 +88,25 @@ class OccupancyGrid:
         self._rasterize()
 
     def _rasterize(self) -> None:
-        pad = self.robot_radius
+        # Block a cell if any point in it places the circular footprint in
+        # contact with an obstacle. Square padding falsely closes narrow lanes
+        # beside the leveling mounts on the hinged TRENCH assemblies.
+        r = self.robot_radius
+        step = self.resolution
+        left = self.x0 + step * np.arange(self.nx)
+        bottom = self.y0 + step * np.arange(self.ny)
         for xmin, xmax, ymin, ymax in self._rects:
-            ix0 = max(0, self._ix(xmin - pad))
-            ix1 = min(self.nx - 1, self._ix(xmax + pad))
-            iy0 = max(0, self._iy(ymin - pad))
-            iy1 = min(self.ny - 1, self._iy(ymax + pad))
-            if ix0 <= ix1 and iy0 <= iy1:
-                self.occupied[ix0:ix1 + 1, iy0:iy1 + 1] = True
+            ix0 = max(0, self._ix(xmin - r) - 1)
+            ix1 = min(self.nx, self._ix(xmax + r) + 2)
+            iy0 = max(0, self._iy(ymin - r) - 1)
+            iy1 = min(self.ny, self._iy(ymax + r) + 2)
+            if ix0 >= ix1 or iy0 >= iy1:
+                continue
+            x, y = left[ix0:ix1], bottom[iy0:iy1]
+            dx = np.maximum(0, np.maximum(xmin - (x + step), x - xmax))
+            dy = np.maximum(0, np.maximum(ymin - (y + step), y - ymax))
+            distance_sq = dx[:, None] ** 2 + dy[None, :] ** 2
+            self.occupied[ix0:ix1, iy0:iy1] |= distance_sq <= r * r + 1e-12
 
     def _ix(self, x: float) -> int:
         return int((x - self.x0) / self.resolution)

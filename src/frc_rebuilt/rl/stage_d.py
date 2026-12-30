@@ -117,6 +117,28 @@ def blue_hub_eligible(clock_s: float, first_inactive: str | None) -> bool:
     return bool(fuel_score_is_eligible("blue", t, first_inactive))
 
 
+# The contact shot table peaks at 1.22 s. Reserve another 0.10 s from
+# feeder to muzzle and 0.28 s for flight variation and sensor sampling.
+SCORE_ARRIVAL_MARGIN_S = 1.60
+
+
+def blue_score_window_open(clock_s: float, first_inactive: str | None) -> bool:
+    """May the training controller feed now and still expect a legal score?
+
+    The real sensor remains authoritative. Check each controller tick through
+    spin-up and release. Unknown AUTO outcome uses the earlier first closure.
+    The RL match resets at the buzzer, even though the rules allow assessment
+    of airborne balls for three more seconds.
+    """
+    t = float(clock_s)
+    arrival = t + SCORE_ARRIVAL_MARGIN_S
+    if not (0. <= t and arrival < MATCH_DURATION_S):
+        return False
+    if first_inactive is None:
+        return arrival < 30. + SCORING_ASSESSMENT_GRACE_S
+    return blue_hub_eligible(t, first_inactive) and blue_hub_eligible(arrival, first_inactive)
+
+
 def blue_hub_obs(clock_s: float, first_inactive: str | None) -> float:
     """Proprio idx-12 encoding of the blue hub state.
 

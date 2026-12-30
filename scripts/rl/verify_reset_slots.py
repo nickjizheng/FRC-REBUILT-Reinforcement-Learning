@@ -3,8 +3,7 @@
 Proves the reset->fresh-observation contract only: env0 gets clock=0, prev-action=0, empty
 magazine/score/router, cleared per-episode fire/dump telemetry, and a non-black camera; the
 returned obs is the batch the caller must adopt; out-of-range indices FAIL FAST; valid
-duplicates dedupe; an untouched env is not reset; and its shared-scene settle time is
-tracked. NOTE: the terminal replay-stream boundary is NOT proven here -- that is the
+duplicates dedupe; an untouched env is not reset; and forced settling is tracked. NOTE: the terminal replay-stream boundary is NOT proven here -- that is the
 collector's job (mark_last_terminal on the final suffix transition) and is proven in the
 candidate=champion continuity integration test, not by reset_slots. Needs Isaac + a GPU.
 Run: C:\\il\\venv\\Scripts\\python.exe scripts/rl/verify_reset_slots.py
@@ -24,18 +23,20 @@ import numpy as np
 def main() -> None:
     from isaacsim import SimulationApp
 
-    app = SimulationApp({"headless": True})
+    from frc_rebuilt.rl.camera import CAMERA_KIT_ARGS
+
+    app = SimulationApp({"headless": True, "extra_args": list(CAMERA_KIT_ARGS)})
     try:
         from frc_rebuilt.rl.vec_env import VecCompetitionEnv, VecEnvCfg
 
         env = VecCompetitionEnv(VecEnvCfg(
-            num_envs=2, template_usd=str(PROJECT_ROOT / "assets/rl/env_template_200.usd"),
+            num_envs=2, template_usd=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"),
             cameras=True, episode_len_s=90.0, preload_prob=0.0, seed=70001,
             spawn_under_trench=True, lock_storage_extended=False,
         ))
         env.reset_all()
         obs, *_ = env.step(np.zeros((2, 7), np.float32))
-        drive = np.zeros((2, 7), np.float32); drive[:, 0] = 0.8
+        drive = np.zeros((2, 7), np.float32); drive[:, 1] = 0.75
         for _ in range(20):                       # advance BOTH envs; robots move, clocks tick
             obs, *_ = env.step(drive)
         clk1_before = float(env.slots[1].clock_s)
@@ -57,6 +58,7 @@ def main() -> None:
                 raised = True
             chk(f"reset_slots({bad}) fails fast (IndexError)", raised)
 
+        before = env.sim.current_time
         fresh = env.reset_slots([0, 0])            # valid duplicates dedupe -> only env 0
         s0 = env.slots[0]
 
@@ -70,11 +72,26 @@ def main() -> None:
         cam0 = float(np.asarray(fresh["rgb"][0]).std())
         chk(f"env0 camera fresh (std={cam0:.1f} > 1, not black)", cam0 > 1.0)
         chk("env1 UNTOUCHED (not reset to 0)", abs(float(env.slots[1].clock_s) - clk1_before) < 1e-6 and clk1_before > 0)
-        chk("env1 forced_reset_settle_s tracked (~1/60 s)",
-            abs(getattr(env.slots[1], "forced_reset_settle_s", 0.0) - 1.0 / 60.0) < 1e-3)
+        chk("forced settle time tracked", abs(
+            env.sim.current_time - before - env.slots[1].forced_reset_settle_s
+        ) < 1.e-6)
+        delta = np.abs(fresh["rgb"].astype(np.float32) - obs["rgb"]).mean(axis=(1, 2, 3, 4))
+        chk(f"images track the reset pose (RGB changes {delta})", delta[0] > delta[1] + 5.)
+        for _ in range(14):
+            obs, *_ = env.step(drive)
+        before = env.sim.current_time
+        env.slots[0].clock_s = 89.95
+        new, _, done, _ = env.step(np.zeros((2, 7), np.float32))
+        delta = np.abs(new["rgb"].astype(np.float32) - obs["rgb"]).mean(axis=(1, 2, 3, 4))
+        chk(f"auto-reset changes the camera view (RGB changes {delta})", delta[0] > 5.)
+        chk("only slot 0 auto-resets", done.tolist() == [True, False])
+        chk("no extra settle on auto-reset", abs(env.sim.current_time - before - .1) < 1e-6)
 
         print(f"\nRESET_SLOTS_VERIFY {'PASS' if ok else 'FAIL'}", flush=True)
         env.close()
+        if not ok:
+            import omni.kit.app
+            omni.kit.app.get_app().post_quit(1)
     finally:
         app.close()
 

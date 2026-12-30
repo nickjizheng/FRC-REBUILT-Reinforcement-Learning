@@ -54,6 +54,8 @@ os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
+from frc_rebuilt.rules import OFFICIAL_MATCH_FUEL
+
 # Populated by main() before isaac_scene builds the driver.
 _CFG: argparse.Namespace | None = None
 # The live HubRouter instance (a main() local in isaac_scene, captured via a
@@ -70,7 +72,7 @@ class _CompositeAgent:
     """
 
     def __init__(self, prefix_agent, suffix_agent, *, stage_d_ferry: bool,
-                 intake_during_return: bool) -> None:
+                 intake_during_return: bool, episode_len_s: float) -> None:
         from frc_rebuilt.rl import policy_v2
 
         self._policy_v2 = policy_v2
@@ -78,15 +80,20 @@ class _CompositeAgent:
         self.suffix_agent = suffix_agent
         self.stage_d_ferry = bool(stage_d_ferry)
         self.intake_during_return = bool(intake_during_return)
+        self.episode_len_s = float(episode_len_s)
         # surfaced for the driver's POLICY_READY banner
         self.train_steps = suffix_agent.train_steps
         self.device = suffix_agent.device
         self.last_phase = 0
 
     def act(self, frames, proprio, explore: bool = False):
+        from frc_rebuilt.rl import stage_d
+
         pv = self._policy_v2
         proprio = np.asarray(proprio, np.float32)
-        legacy = proprio[:, : pv.LEGACY_PROPRIO_DIM]
+        legacy = stage_d.pin_prefix_view(
+            proprio, episode_len_s=self.episode_len_s, legacy_dim=pv.LEGACY_PROPRIO_DIM
+        )
         prefix = np.asarray(
             self.prefix_agent.act(frames, legacy, explore=explore), np.float32
         )
@@ -111,109 +118,19 @@ def _make_driver_class(scene):
 
     class _StageDDriver(base):
         def __init__(self, checkpoint, episode_len_s, mask_illegal_fire,
-                     dump_on_press, start_extended):
+                     dump_on_press, start_extended, prefix_checkpoint=None,
+                     stage_d_first_inactive=None):
             super().__init__(checkpoint, episode_len_s, mask_illegal_fire,
-                             dump_on_press, start_extended)
+                             dump_on_press, start_extended, prefix_checkpoint,
+                             stage_d_first_inactive)
             self.cycle = None
             self.score_cursor = 0
             self.prev_dumping = False
             self.prev_region_home = True
             self.phase_names = ("FIRST", "LEAVE", "COLLECT", "RETURN", "SCORE")
             self.last_reported_phase = None
-            self._annots = None       # None = not resolved yet, {} = unavailable
-            self._annot_tries = 0
-
-        # -- vision: read the viewport render products, not fresh Camera prims --
-        #
-        # A standalone `Camera` annotator stays BLACK in this GUI (verified: no
-        # run on this machine has ever printed POLICY_CAMERAS_READY).  The scene
-        # runs Fabric with /physics/updateToUsd=False to keep 456 FUEL transforms
-        # off USD, and the extra render products never receive frames.  The three
-        # onboard viewport windows the GUI itself opens DO render every frame, so
-        # we attach rgb annotators to THEIR render products instead.  Forcing the
-        # viewport resolution to the trained 640x360 keeps the stride-4 downsample
-        # byte-identical to training (480x270 would give 120x67, not 160x90).
-        #
-        # Lazy, because isaac_scene creates the viewports (line ~1635) AFTER it
-        # constructs and attaches the policy driver (line ~1602).
-        def _ensure_annotators(self):
-            if self._annots:
-                return self._annots
-            if self._annots == {} and self._annot_tries > 300:
-                return {}
-            self._annot_tries += 1
-            try:
-                from omni.kit.viewport.utility import get_viewport_from_window_name
-                import omni.replicator.core as rep
-            except Exception as exc:
-                if self._annot_tries == 1:
-                    print(f"STAGE_D_VIEWPORT_IMPORT_FAILED {exc}", flush=True)
-                self._annots = {}
-                return {}
-            found = {}
-            for name in self.camera_order:
-                try:
-                    vp = get_viewport_from_window_name(f"Viewport {name.title()}")
-                    if vp is None:
-                        continue
-                    if tuple(vp.resolution) != tuple(self.resolution):
-                        vp.resolution = self.resolution
-                    annot = rep.AnnotatorRegistry.get_annotator("rgb")
-                    annot.attach([vp.render_product_path])
-                    found[name] = annot
-                except Exception as exc:
-                    if self._annot_tries % 100 == 1:
-                        print(f"STAGE_D_VIEWPORT_ATTACH_RETRY {name}: {exc}", flush=True)
-            if len(found) == len(self.camera_order):
-                self._annots = found
-                print(
-                    f"STAGE_D_VIEWPORT_ANNOTATORS attached cams={self.camera_order} "
-                    f"res={self.resolution}",
-                    flush=True,
-                )
-                return found
-            self._annots = {}
-            return {}
-
-        @staticmethod
-        def _fit(rgb: np.ndarray, height: int, width: int) -> np.ndarray:
-            """Nearest-neighbour fit to the trained frame size (no cv2/scipy)."""
-            h, w = rgb.shape[:2]
-            if h == height and w == width:
-                return rgb
-            ys = (np.arange(height) * (h / height)).astype(np.int32).clip(0, h - 1)
-            xs = (np.arange(width) * (w / width)).astype(np.int32).clip(0, w - 1)
-            return rgb[ys][:, xs]
-
-        def _read_frames(self):
-            annots = self._ensure_annotators()
-            if not annots:
-                return super()._read_frames()
-            width, height = self.resolution
-            tiles = []
-            min_std = np.inf
-            for name in self.camera_order:
-                raw = annots[name].get_data()
-                arr = np.asarray(raw)
-                if not self.ready and self._annot_tries % 120 == 0:
-                    print(
-                        f"STAGE_D_ANNOT_DEBUG {name} type={type(raw).__name__} "
-                        f"shape={getattr(arr,'shape',None)} dtype={getattr(arr,'dtype',None)} "
-                        f"size={arr.size} "
-                        f"min={arr.min() if arr.size else '-'} "
-                        f"max={arr.max() if arr.size else '-'}",
-                        flush=True,
-                    )
-                self._annot_tries += 1
-                if arr.size and arr.ndim == 3 and arr.shape[0] > 0:
-                    rgb = self._fit(arr[..., :3].astype(np.uint8), height, width)
-                    min_std = min(min_std, float(rgb.std()))
-                else:
-                    rgb = np.zeros((height, width, 3), np.uint8)
-                    min_std = 0.0
-                tiles.append(rgb)
-            frames = np.stack(tiles, axis=0)[None, ...]
-            return frames, (0.0 if not np.isfinite(min_std) else min_std)
+            # Inherit the policy camera readback. Display viewports can be
+            # resized and need not use the training calibration or resolution.
 
         # -- one-time attach: cameras from the base, then BOTH networks --------
         def attach(self, controller) -> None:
@@ -261,6 +178,7 @@ def _make_driver_class(scene):
                 prefix, suffix,
                 stage_d_ferry=cfg.stage_d_ferry,
                 intake_during_return=cfg.intake_during_return,
+                episode_len_s=self.episode_len_s,
             )
 
             self.cycle = CycleV2State(
@@ -319,7 +237,7 @@ def _make_driver_class(scene):
                 print(f"PREFIX_CHECK_MISMATCH {exc}", flush=True)
 
         # -- Stage-D 30-D observation (drives the cycle FSM on the same tick) ---
-        def _build_proprio(self, controller, now_s: float) -> np.ndarray:
+        def _build_proprio(self, controller, now_s: float, *, blue_score: int) -> np.ndarray:
             from frc_rebuilt.rl import stage_d
 
             cfg = _CFG
@@ -348,8 +266,6 @@ def _make_driver_class(scene):
                         "STAGE_D_WARN first_inactive unset at SHIFT 1; assuming 'blue'",
                         flush=True,
                     )
-
-            blue_score = int(getattr(router, "scored", {}).get("blue", 0)) if router else 0
 
             # newly-emitted blue score events since the last policy tick
             new_ids: list[int] = []
@@ -470,8 +386,7 @@ def main() -> None:
     ap.add_argument("--episode-len-s", type=float, default=160.0,
                     help="official match length; normalises proprio[7] and the "
                          "cycle time_remaining feature")
-    ap.add_argument("--max-fuel", type=int, default=456,
-                    help="official field is 456 FUEL")
+    ap.add_argument("--max-fuel", type=int, default=OFFICIAL_MATCH_FUEL)
     ap.add_argument("--stage-d-first-inactive", choices=("auto", "blue", "red"),
                     default="auto",
                     help="'auto' uses the hub the match itself deactivates first "

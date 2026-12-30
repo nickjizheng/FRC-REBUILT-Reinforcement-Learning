@@ -27,7 +27,7 @@ def main() -> None:
     ap.add_argument("--root", default="/dev/shm/frc_dist")
     ap.add_argument("--num-envs", type=int, default=4)
     ap.add_argument("--stage", choices=("A", "B", "C"), default="C")
-    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_96.usd"))
+    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"))
     ap.add_argument("--episode-len-s", type=float, default=90.0)
     ap.add_argument("--preload-prob", type=float, default=0.4)
     ap.add_argument("--spawn-under-trench", action="store_true",
@@ -109,8 +109,9 @@ def main() -> None:
     args = ap.parse_args()
 
     from isaacsim import SimulationApp
+    from frc_rebuilt.rl.camera import CAMERA_KIT_ARGS
 
-    app = SimulationApp({"headless": True})
+    app = SimulationApp({"headless": True, "extra_args": list(CAMERA_KIT_ARGS)})
     try:
         import torch  # noqa: F401
         from frc_rebuilt.rl import distributed as D
@@ -149,10 +150,7 @@ def main() -> None:
             )
         n = args.num_envs
         obs, _, _, _ = env.step(np.zeros((n, 7), np.float32))
-        initial_camera_std = obs["rgb"].std(axis=(2, 3, 4))
-        if bool((initial_camera_std <= 1.0).any()):
-            bad = np.argwhere(initial_camera_std <= 1.0).tolist()
-            raise RuntimeError(f"collector camera black frames at startup: {bad}")
+        # VecCompetitionEnv validates every camera before returning an observation.
         frames = D.to_policy_frames(obs["rgb"])
         agent = DrQV2Agent(
             DrQConfig(
@@ -207,7 +205,6 @@ def main() -> None:
         cyc_completed_ep = np.zeros(n, int)   # aggressive-cycle: completed ordered cycles / ep
         route_ep: list[list] = [[] for _ in range(n)]   # per-slot downsampled path for the trace gallery
         pending_eps: list[dict] = []
-        black_frame_streak = 0
 
         # Second-cycle phase-PBRS rewards progress through the
         # leave->collect->return->unload cycle AFTER the first unload. F = pbrs_gamma*Phi(s')
@@ -271,17 +268,6 @@ def main() -> None:
                     cyc[i].update_leg(pc, len(env.slots[i].controller.magazine))
                     phi_cur.append(cyc[i].potential(pc))
             next_obs, rewards, dones, info = env.step(actions)
-            camera_std = next_obs["rgb"].std(axis=(2, 3, 4))
-            black_frame_streak = (
-                black_frame_streak + 1
-                if bool((camera_std <= 1.0).any())
-                else 0
-            )
-            if black_frame_streak >= 10:
-                bad = np.argwhere(camera_std <= 1.0).tolist()
-                raise RuntimeError(
-                    f"collector cameras stayed black for {black_frame_streak} steps: {bad}"
-                )
             next_frames = D.to_policy_frames(next_obs["rgb"])
             # add the phase-PBRS term to the (raw) reward before buffering for training
             if cyc is not None:

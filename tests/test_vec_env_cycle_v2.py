@@ -8,6 +8,7 @@ import pytest
 
 from frc_rebuilt.rl.cycle_v2 import (
     CyclePhase,
+    CycleV2State,
     FieldRegion,
     Milestone,
     MilestoneEvent,
@@ -16,8 +17,59 @@ from frc_rebuilt.rl.vec_env import (
     EnvSlot,
     VecCompetitionEnv,
     VecEnvCfg,
+    _clear_spawn,
     _effective_fire_mode,
+    _LIVE_EXTRA_LOCAL,
+    _seed_stockpile,
+    _space_neutral_drill,
+    _under_trench_roof,
 )
+
+
+def test_curriculum_spawns_preserve_separation_and_chutes():
+    pos = np.zeros((410, 3), np.float32)
+    pos[:408] = [.1, .1, .075]
+    pos[408:] = [[2., 7., .5], [9., 0., -2.]]
+    _space_neutral_drill(pos)
+    stock = _seed_stockpile(pos, 60, 1.5, -5.6, np.random.default_rng(11))
+    assert len(set(stock)) == 60
+    assert np.all(pos[list(stock), 1] < -4.8)
+    cleared = _clear_spawn(pos, 0., 0., np.pi / 2)
+    assert not np.any((abs(cleared[:, 0]) < .525) & (abs(cleared[:, 1]) < .665))
+    dist = np.linalg.norm(cleared[:, None] - cleared[None], axis=-1)
+    np.fill_diagonal(dist, np.inf)
+    assert dist.min() >= .15
+    assert np.array_equal(cleared[408:], pos[408:])
+
+
+def test_live_inventory_has_clearance_and_starts_inside():
+    from frc_rebuilt.competition_robot import CompetitionRobotController, FEEDER_READY_LOCAL
+    from frc_rebuilt.rollers import ROLLERS, DRUM
+
+    pos = np.vstack((FEEDER_READY_LOCAL, _LIVE_EXTRA_LOCAL))
+    dist = np.linalg.norm(pos[:, None] - pos[None], axis=-1)
+    np.fill_diagonal(dist, np.inf)
+    assert dist.min() >= .15
+    for r in ROLLERS:
+        axle = np.array([r.x, r.z])
+        if r.group == "launch" and r.name != "launch_rear":
+            axle += np.array(DRUM)[[0, 2]]
+        gap = np.linalg.norm(_LIVE_EXTRA_LOCAL[:, [0, 2]] - axle, axis=1)
+        assert gap.min() >= r.radius + .075, r.name
+    c = CompetitionRobotController()
+    c.chassis_pose = lambda: (np.zeros(3), np.array([1., 0., 0., 0.]))
+    c.sync_magazine(SimpleNamespace(get_world_poses=lambda: (pos, None)))
+    assert len(c.magazine) == len(pos)
+
+
+@pytest.mark.parametrize("sx,sy", [(1, 1), (1, -1), (-1, 1), (-1, -1)])
+def test_all_four_trench_interlocks_end_beyond_the_roof(sx, sy):
+    xyz = [sx * 3.35, sy * 3.65, .01]
+    c = SimpleNamespace(chassis_pose=lambda: (xyz, None))
+    assert _under_trench_roof(c)
+    for y in (2.0, 5.2):
+        xyz[1] = sy * y
+        assert not _under_trench_roof(c)
 
 
 class _Fuel:
@@ -45,6 +97,67 @@ def _env(**overrides):
     env._fuel_home = np.zeros((200, 3), np.float32)
     env._fuel_home[:, 2] = 0.076
     return env
+
+
+def test_spatial_trainer_does_not_poll_privileged_fuel_or_copy_unused_rgb(monkeypatch):
+    from frc_rebuilt.rl import vec_env, surround
+    from scripts.rl.train_spatial import environment_config
+    env = _env(num_envs=1)
+    env.cfg = environment_config("trench_collect", 42, 1)
+    env.cameras = [object()]
+    env.camera_names, env.camera_resolution, env.sim = (), (12, 8), None
+    rgb = np.ones((1, 4, 8, 12, 3), dtype=np.uint8)
+    monkeypatch.setattr(vec_env, "read_camera_batch", lambda *a, **kw: rgb)
+    monkeypatch.setattr(surround, "read_surround_batch", lambda frames, *a: frames)
+    slot = _slot(SimpleNamespace())  # No privileged fuel access in this path.
+    slot.controller = SimpleNamespace(
+        chassis_pose=lambda: (np.array([-2., 3., .05]), None),
+        chassis_yaw=lambda: 0., chassis_velocity=lambda: (np.zeros(3), 0.),
+        magazine=[], storage_position=0., intake_on=False, shots_fired=0,
+        state_machine=SimpleNamespace(state=SimpleNamespace(value="READY")),
+    )
+    slot.router.scored = {"blue": 0}
+    slot.cycle_v2 = CycleV2State()
+    env.slots = [slot]
+    obs = env._observe(None)
+    assert set(obs) == {"surround", "proprio"}
+    assert obs["surround"] is rgb and obs["proprio"].shape == (1, 30)
+
+
+@pytest.mark.parametrize("v2", [False, True])
+def test_pose_comes_directly_from_chassis_without_cameras_or_random_draws(v2):
+    env = _env(num_envs=1)
+    env.cfg.stagec_v2 = v2
+    env.cameras = []
+    slot = _slot(SimpleNamespace(get_world_poses=lambda: (env._fuel_home, None)))
+    slot.controller = SimpleNamespace(
+        chassis_pose=lambda: (np.array([-2., 3., .05]), None),
+        chassis_yaw=lambda: -np.pi / 3,
+        chassis_velocity=lambda: (np.zeros(3), 0.),
+        magazine=[], storage_position=0., intake_on=True, shots_fired=0,
+        state_machine=SimpleNamespace(state=SimpleNamespace(value="READY")),
+    )
+    slot.router.scored = {"blue": 6}
+    slot.cycle_v2 = CycleV2State() if v2 else None
+    env.slots = [slot]
+    before = env.rng.bit_generator.state
+    obs = env._observe(None)
+    assert "rgb" not in obs
+    assert env.rng.bit_generator.state == before
+    assert obs["proprio"].shape == (1, 30 if v2 else 22)
+    np.testing.assert_allclose(obs["proprio"][0, :4], [-.25, .375, -np.sqrt(3)/2, .5])
+    np.testing.assert_array_equal(obs["proprio"][0, :4], obs["privileged"][0, :4])
+    from frc_rebuilt.isaac_scene import _RLPolicyDriver
+    gui = _RLPolicyDriver("unused.pt", env.cfg.episode_len_s, False, False, False)
+    gui.cycle = slot.cycle_v2
+    gui.prev_action = slot.prev_action
+    np.testing.assert_array_equal(
+        gui._build_proprio(slot.controller, slot.clock_s, blue_score=6), obs["proprio"]
+    )
+    env.cfg.proprio_noise_std = .02
+    noisy = env._observe(None)
+    assert not np.array_equal(obs["proprio"], noisy["proprio"])
+    np.testing.assert_array_equal(obs["privileged"], noisy["privileged"])
 
 
 def test_large_full_cycle_target_does_not_inflate_return_micro_skill_reserve():
@@ -252,7 +365,10 @@ def test_return_parks_one_preload_batch_and_releases_it_once():
     assert slot.cycle_v2_reserved_ids == expected
     assert len(slot.cycle_v2_reserved_batches) == 1
     assert all(len(batch) == 18 for batch in slot.cycle_v2_reserved_batches)
-    assert np.all(parked[182:, 0] > 9.0)
+    assert np.all(parked[182:, 0] >= 9.0)
+    distances = np.linalg.norm(parked[182:, None] - parked[None, 182:], axis=-1)
+    np.fill_diagonal(distances, np.inf)
+    assert distances.min() >= .15
     assert np.all(parked[182:, 2] == -2.0)
 
     first = env.release_cycle_v2_reserve(0)
@@ -636,3 +752,17 @@ def test_ramp_side_refresh_uses_scoring_side_and_centre_deadband():
     assert env._cycle_v2_select_ramp_side(slot, -1.4) == -1.0
     assert env._cycle_v2_select_ramp_side(slot, 0.1) == -1.0
     assert env._cycle_v2_select_ramp_side(slot, 1.4) == 1.0
+
+
+def test_neutral_start_clears_robot_footprint_without_losing_balls():
+    from frc_rebuilt.rl.vec_env import _clear_spawn
+
+    grid = np.asarray([[.154*i, .154*j, .077] for i in range(-16, 17)
+                       for j in range(-6, 6)] + [[9., 0., -2.], [0., 8.7, .5]], np.float32)
+    moved = _clear_spawn(grid, 0., 0., np.pi / 2)
+    np.testing.assert_array_equal(moved[-2:], grid[-2:])
+    assert not np.any((np.abs(moved[:, 1]) < .665) & (np.abs(moved[:, 0]) < .525))
+    distances = np.linalg.norm(moved[:, None] - moved[None, :], axis=-1)
+    np.fill_diagonal(distances, np.inf)
+    assert distances.min() >= .15
+    assert _clear_spawn(grid, 3.35, -3.88, np.pi / 2) is grid

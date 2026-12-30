@@ -1,6 +1,17 @@
 # Documentation media
 
-The main demo is a complete 160-second Stage-D match. It starts at zero,
+## Stage E
+
+- [Three robots, 729 FUEL](stage-e/FRC-729.mp4) · 163 seconds with the disabled transition.
+- [Solo, 282 FUEL](stage-e/FRC-282-telemetry.mp4) · 160 seconds of original telemetry.
+- [Sensor views](stage-e/perception.png) and [scoring timeline](stage-e/scoring.png).
+- [Release downloads](https://github.com/nickjizheng/FRC-REBUILT-Reinforcement-Learning/releases/tag/v1.1.0) include the 1080p alliance match and a separate 3D rerun of the solo route.
+
+See [how the matches were captured and verified](../STAGE_E.md).
+
+## Stage D
+
+This demo is a complete 160-second Stage-D match. It starts at zero,
 finishes at 201, uses the exact 456-FUEL field, and combines a slanted field
 view with three robot-camera insets and live telemetry.
 

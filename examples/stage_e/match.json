@@ -1,0 +1,155 @@
+{
+  "team_collection": {
+    "first_index": 107,
+    "version": 1,
+    "capacity": 84,
+    "pickup_weight": 0.12
+  },
+  "team_corner_brake": {
+    "first_index": 123,
+    "version": 1
+  },
+  "team_crossing_grace": {
+    "first_index": 91,
+    "version": 1
+  },
+  "team_intervention_0227": {
+    "version": 2,
+    "first": 227,
+    "exit": true,
+    "returns": true,
+    "late": true,
+    "reservation": true,
+    "timing": true
+  },
+  "team_launch_clock": {
+    "first_index": 123,
+    "version": 1
+  },
+  "team_layout_official": {
+    "first_index": 163,
+    "version": 2,
+    "official_train": 6,
+    "official_only": true
+  },
+  "team_opening": {
+    "version": 1,
+    "first_index": 55,
+    "route": "8011_early_unwind.json",
+    "controller_sha256": "136563f7b83e37e13b4b9abaabc9e7dc4ebecb55c7fd2c50d60873b4d0544a02",
+    "route_sha256": "93b3507e5031c8662e6aa3035a901074a6fba2b5fcfbe5bfb8c55ebd93959744"
+  },
+  "team_opening_203": {
+    "version": 2,
+    "first_index": 123,
+    "route": "validated_auto.json",
+    "previous_sha256": "13e2610ac908fa6f5bce132f127f3e552593e384f486d356874b34524fe7a928",
+    "controller_sha256": "ef19ddb332ba6021f6717558ff3816352dc768f7fad3ba9f593bdaa868655c48",
+    "release_sha256": "e3c21ad53c9bbfd48f034172eff4287da2a3c7e84c5b3c5d691aa2f7c9e3535a",
+    "route_sha256": "bdbb8eb2cb2da37cf9b916e8b84a9f4085811435fd70eda9af7bb0e082be4856",
+    "preload_sha256": "4f32dd8b85b1a6f84edc0472aade3c9b2ed6f438f0184b9d4d4e42d690fe739d"
+  },
+  "team_push_0227": {
+    "version": 1,
+    "first_index": 227,
+    "stage": 0
+  },
+  "team_ramp_yield": {
+    "first_index": 123,
+    "version": 1
+  },
+  "team_sender_0227": {
+    "version": 1,
+    "first_index": 227,
+    "template": "v15",
+    "profile": {
+      "drum": 1,
+      "guide": 6.7,
+      "packed": 5.05,
+      "bed": 6.5,
+      "start_bed": 2.85,
+      "start_guide": 5.3,
+      "packed_trim": 0.0,
+      "range_trim": 0.0,
+      "wing_trim": 0.0,
+      "hood_trim": 0.0,
+      "far_guide": null,
+      "far_start_guide": null,
+      "only_at_stop": true,
+      "long_map": [
+        [
+          3,
+          0,
+          0
+        ],
+        [
+          3.4,
+          -0.1,
+          0
+        ],
+        [
+          3.65,
+          -0.1,
+          0
+        ],
+        [
+          3.85,
+          0,
+          0
+        ]
+      ],
+      "far_floor": null,
+      "min_long_load": 12
+    }
+  },
+  "team_short_volley": {
+    "first_index": 115,
+    "version": 1
+  },
+  "team_tempo_0227": {
+    "first_index": 227,
+    "peak_translation": 0.85,
+    "version": 1,
+    "yield_crossing": true,
+    "trench_escape": true,
+    "closed_topup": true,
+    "window_advice": true,
+    "spacing": true,
+    "trench_option": true,
+    "camera_pickup": true,
+    "check_mouth": true,
+    "clear_home": true,
+    "keep_crossing": true,
+    "inner_bump": true,
+    "post_clearance": true,
+    "check_fold": true,
+    "ramp_queue": true,
+    "cycle_budget": true,
+    "pickup_memory": true,
+    "adaptive_cycle": true,
+    "adaptive_pickup": true,
+    "efficient_exit": true,
+    "reset_approach": true,
+    "return_traffic": true,
+    "loaded_lip": true,
+    "live_volley": true,
+    "side_pickup": true,
+    "strategic_ferry": true,
+    "agile": true,
+    "turn_brake": true,
+    "slide_guard": true
+  },
+  "team_throat_retry": {
+    "first_index": 99,
+    "version": 1
+  },
+  "match_repairs": {
+    "version": 1,
+    "template": "v15"
+  },
+  "cycle_plan": {
+    "challenger": "neural_return_v5",
+    "physics_threads": 4,
+    "end_epoch": 0
+  }
+}

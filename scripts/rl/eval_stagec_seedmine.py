@@ -11,7 +11,7 @@ Examples (PowerShell, from the repository root)::
     C:\il\venv\Scripts\python.exe scripts/rl/eval_stagec_seedmine.py `
       --checkpoint runs/stagec_v23_cycle1_v2_000075000.pt `
       --prefix-checkpoint runs/aggressive_near_high75_ft_000165000.pt `
-      --template assets/rl/env_template_200.usd `
+      --template assets/rl/env_template_contact.usd `
       --mode full --episodes 16 --num-envs 2 `
       --env-seed 750000 --action-seed 750000 `
       --action-mode policy-noise `
@@ -158,6 +158,8 @@ def _jsonable(value: Any) -> Any:
 def episode_succeeded(stats: dict[str, Any]) -> bool:
     """A v2 success is an ordered, qualified second-cycle score."""
 
+    if stats.get("terminal_reason") == "unhealthy":
+        return False
     return bool(
         int(stats.get("cycles_completed", 0) or 0) >= 1
         or int((stats.get("milestones") or {}).get("cycle_scored", 0) or 0) >= 1
@@ -174,6 +176,8 @@ def capture_tier(
     the robot completed the second dump.
     """
 
+    if stats.get("terminal_reason") == "unhealthy":
+        return None
     if episode_succeeded(stats):
         return "cycle"
     returned_home = int(
@@ -307,7 +311,8 @@ def atomic_save_capture(
 
 
 def summarize(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    episodes = list(records)
+    raw = list(records)
+    episodes = [row for row in raw if row.get("terminal_reason") != "unhealthy"]
     scored = [int(item.get("scored", 0) or 0) for item in episodes]
     collected = [int(item.get("collected", 0) or 0) for item in episodes]
     successes = sum(bool(item.get("success", episode_succeeded(item))) for item in episodes)
@@ -321,13 +326,15 @@ def summarize(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     count = len(episodes)
     return {
         "schema": SCHEMA,
-        "episodes": count,
+        "episodes": len(raw),
+        "healthy_episodes": count,
+        "unhealthy_episodes": len(raw) - count,
         "successes": int(successes),
-        "success_rate": round(float(successes) / count, 6) if count else 0.0,
-        "mean_scored": round(float(np.mean(scored)), 3) if scored else 0.0,
-        "max_scored": max(scored, default=0),
-        "mean_collected": round(float(np.mean(collected)), 3) if collected else 0.0,
-        "max_collected": max(collected, default=0),
+        "success_rate": round(float(successes) / count, 6) if count else None,
+        "mean_scored": round(float(np.mean(scored)), 3) if scored else None,
+        "max_scored": max(scored, default=None),
+        "mean_collected": round(float(np.mean(collected)), 3) if collected else None,
+        "max_collected": max(collected, default=None),
         "cycles_completed": sum(int(item.get("cycles_completed", 0) or 0) for item in episodes),
         "dump_attempts": sum(int(item.get("dump_attempts", 0) or 0) for item in episodes),
         "clean_dumps": sum(
@@ -358,6 +365,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument(
+        "--allow-camera-rig-migration", action="store_true",
+        default=os.environ.get("STAGEC_V2_ALLOW_CAMERA_RIG_MIGRATION") == "1",
+    )
+    parser.add_argument(
         "--prefix-checkpoint",
         "--stagec-v2-prefix-checkpoint",
         dest="prefix_checkpoint",
@@ -367,7 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--template",
         type=Path,
-        default=PROJECT_ROOT / "assets" / "rl" / "env_template_200.usd",
+        default=PROJECT_ROOT / "assets" / "rl" / "env_template_contact.usd",
     )
     parser.add_argument("--mode", choices=RESET_MODES, default="full")
     parser.add_argument("--episodes", type=int, default=16)
@@ -376,8 +387,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--episode-len-s",
         type=float,
         default=None,
-        help="defaults to 120 seconds for full and 75 seconds for return",
+        help="defaults to 160 seconds for full and 75 seconds for return",
     )
+    parser.add_argument("--stage-d", action="store_true")
+    parser.add_argument(
+        "--stage-d-first-inactive", default="red", choices=("red", "blue", "random", "rules")
+    )
+    parser.add_argument("--stage-d-synthetic-red-auto-max", type=int, default=0)
+    parser.add_argument("--stage-d-ferry-min-load", type=int, default=0)
+    parser.add_argument("--stage-d-live-return-load", type=int, default=0)
+    parser.add_argument("--stage-d-return-lead-s", type=float, default=0.0)
+    parser.add_argument("--stage-d-prefix-rescue-s", type=float, default=0.0)
+    parser.add_argument("--stage-d-owncourt-min-balls", type=int, default=2)
+    for flag in (
+        "preload", "ferry", "ferry-dump-on-press", "ferry-entitled-only",
+        "ferry-blackout-only", "return-when-live", "owncourt-loop",
+        "owncourt-rearm", "owncourt-blackout-intake",
+    ):
+        parser.add_argument(f"--stage-d-{flag}", action="store_true")
     parser.add_argument("--env-seed", "--seed", dest="env_seed", type=int, default=7000)
     parser.add_argument(
         "--action-seed",
@@ -525,6 +552,33 @@ def resolved_episode_len_s(args: argparse.Namespace) -> float:
     return 160.0 if args.mode == "full" else 75.0
 
 
+def _evaluation_settings(args: argparse.Namespace, metadata: dict[str, Any]) -> dict:
+    """Reconstruct the collector's match settings and legal suffix action mask."""
+    from frc_rebuilt.rl.cycle_v2 import COLLECT_UNTIL_PREFERRED_REVISIONS, RETURN_INTAKE_REVISIONS
+    from frc_rebuilt.rl.replay_v2 import ferry_eligible
+
+    settings = {key: value for key, value in vars(args).items() if key.startswith("stage_d")}
+    settings["stage_d_synthetic_red_auto"] = (0, settings.pop("stage_d_synthetic_red_auto_max"))
+    if "stage_d_ferry" in metadata and args.stage_d_ferry != (
+        bool(metadata["stage_d_ferry"]) and ferry_eligible(args.mode)
+    ):
+        raise ValueError("stage_d_ferry disagrees with the trained action mask")
+    revision = metadata.get("reward_revision")
+    intake = bool(metadata.get("intake_during_return", False))
+    if revision in RETURN_INTAKE_REVISIONS and not intake:
+        raise ValueError(f"{revision} requires intake_during_return=true")
+    settings["cycle_v2_intake_during_return"] = intake
+    settings["cycle_v2_collect_until_preferred"] = bool(
+        revision in COLLECT_UNTIL_PREFERRED_REVISIONS
+        and int(metadata.get("preferred_repeat_load", 0))
+        and (
+            int(metadata.get("collect_stall_steps", 0)) > 0
+            or float(metadata.get("return_time_guard", 0.0)) > 0.0
+        )
+    )
+    return settings
+
+
 def _prepare_output(path: Path | None, overwrite: bool) -> None:
     if path is None:
         return
@@ -606,19 +660,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     _prepare_output(args.trajectory_out, args.overwrite)
 
     from isaacsim import SimulationApp
+    from frc_rebuilt.rl.camera import CAMERA_KIT_ARGS
 
-    app = SimulationApp({"headless": True, "multi_gpu": False})
+    app = SimulationApp({"headless": True, "multi_gpu": False, "extra_args": list(CAMERA_KIT_ARGS)})
     env = None
     try:
         import torch
 
-        from frc_rebuilt.rl import distributed as D
+        from frc_rebuilt.competition_robot import CAMERA_RIG_REVISION, PHYSICS_CONTRACT
+        from frc_rebuilt.rl import distributed as D, stage_d
         from frc_rebuilt.rl.cycle_v2 import (
             COLLECT_UNTIL_PREFERRED_REVISIONS,
             POSTDUMP_COMPLETE_CYCLE_REVISIONS,
             POSTDUMP_TARGET_REVISIONS,
             RAMP_OUT_REVISIONS,
-            RETURN_INTAKE_REVISIONS,
             SCORE_EFFICIENCY_REVISIONS,
             SUPPORTED_ROUTE_EFFICIENCY_REVISIONS,
         )
@@ -626,6 +681,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         from frc_rebuilt.rl.policy_v2 import (
             LEGACY_PROPRIO_DIM,
             apply_executed_action_policy,
+            check_camera_transfer,
             compose_phase_actions,
             validate_composite_metadata,
         )
@@ -648,6 +704,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             payload = torch.load(args.checkpoint, map_location="cpu")
         prefix_sha256 = _sha256_file(args.prefix_checkpoint)
         metadata = validate_composite_metadata(payload.get("stagec_v2"), prefix_sha256)
+        source_rig = check_camera_transfer(
+            metadata, CAMERA_RIG_REVISION, allow_migration=args.allow_camera_rig_migration
+        )
         checkpoint_sha256 = _sha256_file(args.checkpoint)
         template_sha256 = _sha256_file(args.template)
         reward_revision = metadata.get("reward_revision")
@@ -662,16 +721,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             *RAMP_OUT_REVISIONS,
         )
         ramp_out_revision = reward_revision in RAMP_OUT_REVISIONS
-        return_intake_revision = reward_revision in RETURN_INTAKE_REVISIONS
-        return_intake_enabled = (
-            bool(metadata["intake_during_return"])
-            if return_intake_revision
-            else False
-        )
-        if return_intake_revision and not return_intake_enabled:
-            raise ValueError(
-                f"{reward_revision} requires intake_during_return=true"
-            )
+        settings = _evaluation_settings(args, metadata)
 
         cfg = VecEnvCfg(
             num_envs=int(args.num_envs),
@@ -689,6 +739,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             dump_on_press=True,
             max_dump_ticks=_metadata_number(metadata, "max_dump_ticks", int),
             stagec_v2=True,
+            **settings,
             cycle_v2_reset_modes=(str(args.mode),),
             cycle_v2_target_load=_metadata_number(metadata, "target_load", int),
             cycle_v2_reserve_count=_metadata_number(metadata, "reserve_count", int),
@@ -757,9 +808,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 if reward_revision in SCORE_EFFICIENCY_REVISIONS
                 else 0
             ),
-            cycle_v2_collect_until_preferred=(
-                reward_revision in COLLECT_UNTIL_PREFERRED_REVISIONS
-            ),
             cycle_v2_collect_stall_steps=(
                 int(metadata["collect_stall_steps"])
                 if reward_revision in COLLECT_UNTIL_PREFERRED_REVISIONS
@@ -769,9 +817,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 float(metadata["return_time_guard"])
                 if reward_revision in COLLECT_UNTIL_PREFERRED_REVISIONS
                 else 0.0
-            ),
-            cycle_v2_intake_during_return=(
-                return_intake_enabled
             ),
             cycle_v2_repeat_load_return_bonus=(
                 float(metadata["repeat_load_return_bonus"])
@@ -883,8 +928,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
         # Match collector startup: the constructor resets; take one zero-action step.
         obs, _, _, _ = env.step(np.zeros((args.num_envs, 7), np.float32))
-        if bool((obs["rgb"].std(axis=(2, 3, 4)) <= 1.0).any()):
-            raise RuntimeError("Stage C evaluator produced black startup frames")
 
         frames = D.to_policy_frames(obs["rgb"])
         agent = DrQV2Agent(
@@ -941,6 +984,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "checkpoint_train_steps": int(agent.train_steps),
             "checkpoint_v2_updates": int(payload.get("v2_updates", 0)),
             "stagec_v2_metadata": _jsonable(metadata),
+            "physics_contract": PHYSICS_CONTRACT,
+            "source_camera_rig": source_rig,
+            "camera_rig_revision": CAMERA_RIG_REVISION,
+            **_jsonable(settings),
             "prefix_checkpoint": str(args.prefix_checkpoint.resolve()),
             "prefix_sha256": prefix_sha256,
             "template": str(args.template.resolve()),
@@ -1008,14 +1055,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     prefix = prefix_agent.act(
                         frames,
-                        obs["proprio"][:, :LEGACY_PROPRIO_DIM],
+                        stage_d.pin_prefix_view(
+                            obs["proprio"], episode_len_s=cfg.episode_len_s,
+                            legacy_dim=LEGACY_PROPRIO_DIM,
+                        ),
                         explore=False,
                     ).astype(np.float32)
                     actions = compose_phase_actions(prefix, candidate, obs["proprio"])
                     actions = apply_executed_action_policy(
                         actions,
                         obs["proprio"],
-                        intake_during_return=return_intake_enabled,
+                        intake_during_return=cfg.cycle_v2_intake_during_return,
+                        stage_d_ferry=cfg.stage_d_ferry,
                     )
 
                     if trajectory_handle is not None:

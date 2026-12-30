@@ -26,6 +26,8 @@ from typing import Any
 
 import numpy as np
 
+from frc_rebuilt.official_field import HUB_CENTER_Y_M, HUB_RIM_Z_M, active_cache
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SPEC_PATH = PROJECT_ROOT / "assets" / "fresh_frc" / "robot" / "robot_spec.json"
 
@@ -68,9 +70,11 @@ SHOOTER_DIRECTION_LOCAL_AIM0 = np.array(
     [0.33508985, 0.02713615, 0.94179532], dtype=np.float32
 )
 
-# Upper FRC MarkBall trigger centers.  A physical shot is aimed through this
-# opening and then falls through the real HUB geometry to the scorer below.
+# Aim through the actual opening, retaining the old trigger targets for legacy scenes.
 HUB_MARKBALL_TARGETS = {
+    "red": np.array([0.0, HUB_CENTER_Y_M, HUB_RIM_Z_M], dtype=np.float32),
+    "blue": np.array([0.0, -HUB_CENTER_Y_M, HUB_RIM_Z_M], dtype=np.float32),
+} if active_cache() else {
     "red": np.array([0.0199, 3.6874, 1.3646], dtype=np.float32),
     "blue": np.array([-0.0199, -3.6874, 1.3646], dtype=np.float32),
 }
@@ -692,6 +696,10 @@ class ShooterStateMachine:
         self.continuous = False
         self._hold = False
 
+    def finish_single(self) -> None:
+        """Acknowledge a physical exit without cancelling a held trigger."""
+        self._queued_single = False
+
     # -- queries --------------------------------------------------------------
     @property
     def wants_fire(self) -> bool:
@@ -718,7 +726,7 @@ class ShooterStateMachine:
         return (len(recent) - 1) / span if span > 1e-9 else 0.0
 
     # -- core tick ------------------------------------------------------------
-    def tick(self, inputs: ShooterInputs, now_s: float) -> dict[str, Any]:
+    def tick(self, inputs: ShooterInputs, now_s: float, *, wait_for_exit: bool = False) -> dict[str, Any]:
         want = self.wants_fire
         # We run the aim pipeline whenever firing is requested or target lock is
         # engaged; otherwise the drivetrain is free for navigation.
@@ -765,8 +773,8 @@ class ShooterStateMachine:
                 self.last_feed_time = now_s
                 self.feeds += 1
                 self.feed_times.append(now_s)
-                if self._queued_single:
-                    self._queued_single = False
+                if not wait_for_exit:
+                    self.finish_single()
 
         self.last_blocked_reason = reason
         return {

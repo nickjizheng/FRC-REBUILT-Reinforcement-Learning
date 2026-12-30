@@ -1,0 +1,32 @@
+{
+  "tick": 282,
+  "robot": 1,
+  "phase": "collect",
+  "held": 20,
+  "slides": {
+    "horizontal_retract": -0.00012788614549208432,
+    "vertical_lower": -0.004228152800351381,
+    "shooter_lower": -0.002456298330798745
+  },
+  "camera_order": [
+    "intake",
+    "shooter",
+    "navigation",
+    "right"
+  ],
+  "point_counts": [
+    14186,
+    6275,
+    8734,
+    9900
+  ],
+  "points": 39095,
+  "observed_cells": 7627,
+  "cells": 25600,
+  "cell_m": 0.05,
+  "stride": 4,
+  "resolution": [
+    640,
+    360
+  ]
+}

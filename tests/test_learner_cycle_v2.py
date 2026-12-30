@@ -118,6 +118,30 @@ def test_v23_resume_metadata_pins_prefix_and_action_policy():
         _validate_resume_metadata(wrong_policy, expected)
 
 
+def test_resume_requires_matching_physics_and_ferry_contract():
+    current = {"physics_contract": "current", "stage_d_ferry": True}
+    _validate_resume_metadata(dict(current), current)
+    for old in ({}, dict(current, physics_contract="old")):
+        with pytest.raises(ValueError, match="warm-start-policy"):
+            _validate_resume_metadata(old, current)
+    with pytest.raises(ValueError, match="stage_d_ferry"):
+        _validate_resume_metadata(dict(current, stage_d_ferry=False), current)
+
+
+def test_legacy_camera_transfer_is_explicit_and_cannot_relabel_the_parent():
+    from frc_rebuilt.rl.policy_v2 import check_camera_transfer
+
+    with pytest.raises(ValueError, match="allow-camera-rig-migration"):
+        check_camera_transfer({}, "roller_clearance_v1", allow_migration=False)
+    with pytest.warns(RuntimeWarning, match="frozen opener"):
+        rig = check_camera_transfer({}, "roller_clearance_v1", allow_migration=True)
+    assert rig == "unversioned_front_center"
+    current = {"camera_rig_revision": "roller_clearance_v1"}
+    with pytest.raises(ValueError, match="camera_rig_revision"):
+        _validate_resume_metadata({}, current)
+    _validate_resume_metadata(dict(current), current)
+
+
 def test_actor_interval_summary_keeps_actor_steps_and_ignores_nonfinite_values():
     summary = _summarize_actor_interval_metrics(
         [
@@ -690,6 +714,13 @@ def test_elite_episode_keeps_only_trainable_suffix_and_prefers_cycle_tier():
     assert arrays["done"].tolist() == [False, False, True]
 
 
+@pytest.mark.parametrize("group", ["full", "return", "postdump"])
+def test_unhealthy_episodes_are_never_teachers(group):
+    episode = _captured_elite(group=group, cycles=1, terminal_reason="unhealthy")
+    assert _elite_tier(episode.stats) is None
+    assert _prepare_elite_episode(episode) is None
+
+
 def test_multi_cycle_elite_has_higher_tier_than_cycle2_only():
     assert _elite_tier(_captured_elite(cycles=2).stats) == "multi_cycle"
     tier, arrays = _prepare_elite_episode(_captured_elite(cycles=2))
@@ -837,7 +868,9 @@ def test_elite_archive_round_trip_and_contract_rejection(tmp_path):
         _load_elite_archive(path, contract)
 
 
-def test_elite_archive_pruning_is_per_pool_without_backfill(tmp_path):
+def test_elite_archive_pruning_is_per_pool_without_backfill(tmp_path, monkeypatch):
+    # Multiple compressed episodes can complete within a Windows clock tick.
+    monkeypatch.setattr("time.time_ns", lambda: 12345)
     contract = {"schema_version": SCHEMA_VERSION}
     paths: dict[str, list] = {"full_cycle": [], "return": []}
     for index in range(4):
@@ -1146,6 +1179,15 @@ def test_seedmine_behavior_only_requires_complete_provenance_pair(tmp_path):
         tmp_path / "source.pt",
         behavior_only=True,
     )
+
+
+def test_unversioned_seedmine_cannot_enter_physical_replay(tmp_path):
+    archive = tmp_path / "episode.npz"
+    _write_seedmine_archive(archive, source_sha="b" * 64, prefix_sha="a" * 64)
+    with pytest.raises(ValueError, match="physics_contract"):
+        _load_seedmine_archive_record(
+            archive, {**_seedmine_contract("a" * 64), "physics_contract": "current"}, "b" * 64
+        )
 
 
 def test_seedmine_behavior_only_never_enters_critic_replay(tmp_path):

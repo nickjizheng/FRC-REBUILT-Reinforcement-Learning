@@ -5,9 +5,11 @@ from types import SimpleNamespace
 import numpy as np
 
 from frc_rebuilt.rl.replay_v2 import (
+    CONTRACT_FIELD,
     CapturedEpisode,
     GroupedPerEnvReplay,
     UniformChunkIngestor,
+    replay_contract_tag,
 )
 
 
@@ -84,6 +86,7 @@ def test_group_quotas_and_unavailable_group_redistribution():
     assert replay.last_ring_counts[1] > replay.last_ring_counts[0]
     assert np.count_nonzero(batch.reward == 15.0) == 6  # 10 + .5 * 10
     assert np.count_nonzero(batch.reward == 30.0) == 6  # 20 + .5 * 20
+    np.testing.assert_array_equal(batch.ferry_eligible, batch.reward == 15.0)
 
 
 def test_configured_group_weights_are_exact_and_n_step_never_crosses_rings():
@@ -304,3 +307,68 @@ def test_nonfinite_row_taints_capture_until_episode_boundary():
         )
     )
     assert clean["completed_episodes"][0].arrays["reward"].tolist() == [4.0]
+
+
+def test_corrupt_terminal_does_not_shift_elite_stats_to_the_next_episode():
+    replay = GroupedPerEnvReplay(
+        stream_groups=("full",), capacity_per_env=32, **RING_KWARGS
+    )
+    ingestor = UniformChunkIngestor(replay, collector_envs=1, capture_groups=("full",))
+    result = ingestor.ingest(_chunk(
+        0, 0, [[1, 2, 3, 4]], bad_at=(0, 1), dones=[[False, True, True, True]],
+        episodes=[{"env_index": 0, "episode_seq": n} for n in (10, 11, 12)],
+    ))
+    assert result["rejected"] == 1
+    assert replay.rings[0].done[0]
+    assert [
+        (ep.stats["episode_seq"], ep.arrays["reward"].tolist())
+        for ep in result["completed_episodes"]
+    ] == [(11, [3.0]), (12, [4.0])]
+
+
+def test_unmatched_terminal_counts_cannot_certify_elite_capture():
+    replay = GroupedPerEnvReplay(
+        stream_groups=("full",), capacity_per_env=32, **RING_KWARGS
+    )
+    ingestor = UniformChunkIngestor(replay, collector_envs=1, capture_groups=("full",))
+    result = ingestor.ingest(_chunk(
+        0, 0, [[1, 2]], dones=[[True, True]],
+        episodes=[{"env_index": 0, "episode_seq": 1, "cycles_completed": 2}],
+    ))
+    assert result["added"] == 2
+    assert all(not ep.stats for ep in result["completed_episodes"])
+
+
+def test_late_learner_cannot_capture_an_episode_already_in_progress():
+    replay = GroupedPerEnvReplay(
+        stream_groups=("full",), capacity_per_env=32, **RING_KWARGS
+    )
+    ingestor = UniformChunkIngestor(replay, collector_envs=1, capture_groups=("full",))
+    result = ingestor.ingest(_chunk(
+        0, 5, [[1, 2, 3]], dones=[[True, False, True]],
+        episodes=[{"env_index": 0, "episode_seq": n} for n in (8, 9)],
+    ))
+    assert [ep.stats["episode_seq"] for ep in result["completed_episodes"]] == [9]
+    assert result["added"] == 3
+
+
+def test_transport_rejects_stale_or_unversioned_chunks_and_closes_open_tail(tmp_path):
+    from frc_rebuilt.rl import distributed as D
+
+    replay = GroupedPerEnvReplay(
+        stream_groups=("full",), capacity_per_env=32, **RING_KWARGS
+    )
+    current = {"physics_contract": "current", "stage_d_ferry": True}
+    ingestor = UniformChunkIngestor(replay, collector_envs=1, expected_contract=current)
+    sources = (current, None, dict(current, physics_contract="old"),
+               dict(current, stage_d_ferry=False), current)
+    for seq, source in enumerate(sources):
+        chunk = _chunk(0, seq, [[seq + 1]])
+        if source:
+            chunk.arrays[CONTRACT_FIELD] = replay_contract_tag(source)
+        D.write_chunk(D.collector_dir(tmp_path, 0), seq, chunk.arrays, [])
+    chunks = D.drain_chunks(tmp_path, 1, set(), field_keys=(*D.FIELD_KEYS, CONTRACT_FIELD))
+    results = [ingestor.ingest(chunk) for chunk in chunks]
+    assert [r["added"] for r in results] == [1, 0, 0, 0, 1]
+    assert [r["invalid_chunk"] for r in results] == [False, True, True, True, False]
+    assert replay.rings[0].done[:2].tolist() == [True, False]

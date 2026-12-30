@@ -28,28 +28,8 @@ wrapper BEFORE `isaac_scene.main()` creates the SimulationApp. Our wrapper:
     VERBATIM (drive + shooter FSM), then
   * delegates to the ORIGINAL update() for the shooter/aim tick.
 
-============================ HONEST HEALTH WARNING ============================
-This wrapper is UNPROVEN and must be validated on the GPU box. The load-bearing
-risk is the OBSERVATION, not the control:
-
-  isaac_scene renders with Fabric + /physics/updateToUsd=False and advances the
-  view with `sim.step(render=False)` + a bare `sim.render()` every other frame
-  (isaac_scene.py:1347,1351). It NEVER calls `sim.step(render=True)` and it does
-  NOT create RGB `isaacsim.sensors.camera.Camera` annotators -- it only opens
-  display-only GPU *viewport windows* at 320x180 (isaac_scene.py:1197-1245).
-  vec_env's own note is explicit that headless Camera annotators are fed ONLY by
-  full Kit updates (`sim.step(render=True)`) and that "a bare sim.render() leaves
-  them black" (vec_env.py:461-462). We CANNOT force render=True from here without
-  editing isaac_scene.py.
-
-  Therefore the Camera annotators this wrapper attaches MAY read black/stale in
-  isaac_scene's loop. The wrapper GATES on this: until all three cameras show
-  real content (std > 1.0, the same gate as vec_env.py:475) it drives NOTHING,
-  and after ~5 s of black frames it prints CAMERA_NEVER_FED and keeps idling.
-  If you see CAMERA_NEVER_FED, the rich GUI cannot faithfully feed a vision
-  policy without an edit to isaac_scene.py -- use scripts/rl/play_policy.py
-  instead (a bare Isaac viewer running the vec_env obs pipeline VERBATIM, which
-  is the guaranteed-correct way to watch the policy drive).
+The wrapper enables the scene's full Kit render updates for RGB readback.
+It idles during startup and rejects a camera failure before acting.
 
 Secondary fidelity gaps vs. the training obs (documented, minor):
   * proprio[14] = blue score / 20: the HubRouter that owns the score is a local
@@ -80,16 +60,8 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 import numpy as np
 
-
-def to_policy_frames(rgb: np.ndarray) -> np.ndarray:
-    """(N, C_cam, 360, 640, 3) uint8 -> (N, 9, 90, 160) uint8 (4x downsample).
-
-    Copied VERBATIM from scripts/rl/train_drqv2.py:to_policy_frames /
-    play_policy.py so the policy sees byte-identical inputs to training.
-    """
-    small = rgb[:, :, ::4, ::4, :]
-    n, cams, h, w, c = small.shape
-    return small.transpose(0, 1, 4, 2, 3).reshape(n, cams * c, h, w).copy()
+from frc_rebuilt.rl.camera import read_gui_frames, to_policy_frames
+from frc_rebuilt.rules import OFFICIAL_MATCH_FUEL
 
 
 # --------------------------------------------------------------------------- #
@@ -170,23 +142,14 @@ def _lazy_setup(controller) -> None:
         _STATE.storage_snapped = True
 
 
-def _read_frames() -> tuple[np.ndarray, float]:
-    """Stack the 3 cameras into (1, 3, 360, 640, 3) uint8 in training order and
-    return the frames plus the minimum per-camera colour std (the readiness
-    signal, same threshold as vec_env.py:475)."""
-    tiles = []
-    min_std = np.inf
-    for name in _STATE.camera_order:
-        rgba = np.asarray(_STATE.cameras[name].get_rgba())
-        if rgba.size and rgba.ndim == 3:
-            rgb = rgba[..., :3].astype(np.uint8)
-            min_std = min(min_std, float(rgb.std()))
-        else:
-            rgb = np.zeros((360, 640, 3), np.uint8)
-            min_std = 0.0
-        tiles.append(rgb)
-    frames = np.stack(tiles, axis=0)[None, ...]  # (1, 3, 360, 640, 3)
-    return frames, (0.0 if not np.isfinite(min_std) else min_std)
+def _read_frames() -> tuple[np.ndarray | None, float]:
+    from isaacsim.core.api import SimulationContext
+    from frc_rebuilt.competition_robot import CAMERA_RESOLUTION
+
+    return read_gui_frames(
+        _STATE.cameras, _STATE.camera_order, CAMERA_RESOLUTION,
+        ready=_STATE.ready, sim=SimulationContext.instance(),
+    )
 
 
 def _build_proprio(controller, now_s: float) -> np.ndarray:
@@ -247,21 +210,19 @@ def _patched_update(
     st.calls += 1
 
     # ---- observation-readiness gate ------------------------------------------
-    frames, min_std = _read_frames()
+    if not st.ready or st.calls % 3 == 1:
+        frames, min_std = _read_frames()
     if not st.ready:
-        if min_std > 1.0:
+        if frames is not None:
             st.ready = True
             print(f"PLAY_FULL_GUI_CAMERAS_READY call={st.calls} std={min_std:.1f}", flush=True)
+            st.calls = 1
         else:
             st.black_calls += 1
             if st.black_calls > 150 and not st.warned_black:  # ~5 s at 30 Hz
                 st.warned_black = True
                 print(
-                    "CAMERA_NEVER_FED: onboard Camera annotators are still black after "
-                    f"{st.black_calls} frames. isaac_scene's render path (sim.render() "
-                    "only, Fabric, updateToUsd=False) does not feed RGB annotators, so a "
-                    "vision policy CANNOT see in this GUI without editing isaac_scene.py. "
-                    "Use scripts/rl/play_policy.py instead.",
+                    f"CAMERA_NEVER_FED: invalid camera frames after {st.black_calls} calls",
                     flush=True,
                 )
             # do NOT act on black observations; let the robot idle (alive + interactive)
@@ -349,7 +310,7 @@ def main() -> None:
     ap.add_argument("--dump-on-press", action="store_true",
                     help="one press empties the whole magazine (only for models trained "
                     "with that mechanic)")
-    ap.add_argument("--max-fuel", type=int, default=456,
+    ap.add_argument("--max-fuel", type=int, default=OFFICIAL_MATCH_FUEL,
                     help="passed through to isaac_scene (dynamic FUEL bodies)")
     ap.add_argument(
         "--gui-intake-substeps",
@@ -398,6 +359,7 @@ def main() -> None:
         "--gui-render-hz",
         str(args.gui_render_hz),
     ]
+    os.environ["FRC_FEED_CAMERAS"] = "1"
     scene.main()
 
 

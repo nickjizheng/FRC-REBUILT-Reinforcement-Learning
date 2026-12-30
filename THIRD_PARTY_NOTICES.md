@@ -49,7 +49,8 @@ source asset before redistribution.
 `docs/images/rebuilt-isaac-sim.jpg`, `docs/media/onboard-policy-rollout.gif`,
 and the `docs/media/fsg9-3230-seed1040101-score188-*` and
 `docs/media/frc-rebuilt-score-201-*` rollout media are
-documentation captures. The project MIT license does not grant rights in the
+documentation captures. This also applies to `docs/media/stage-e/**` and
+the videos and rendered observations in the Stage E release. The project MIT license does not grant rights in the
 depicted interfaces, third-party assets, names, logos, or trademarks.
 
 FIRST®, FIRST® Robotics Competition, and FRC® are registered trademarks of

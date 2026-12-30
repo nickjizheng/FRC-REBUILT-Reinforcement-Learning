@@ -17,6 +17,7 @@ actually received rather than the candidate network's pre-mask suggestion.
 from __future__ import annotations
 
 from enum import IntEnum
+import warnings
 
 import numpy as np
 
@@ -36,6 +37,30 @@ ACTION_STORAGE = 4
 ACTION_SHOOT = 5
 ACTION_FERRY = 6
 ACTION_DIM = 7
+LEGACY_CAMERA_RIG = "unversioned_front_center"
+
+
+def check_camera_transfer(
+    metadata: dict, target_rig: str, *, allow_migration: bool
+) -> str:
+    """Return the actual source rig for a policy transfer or read-only probe."""
+    source = metadata.get("camera_rig_revision", LEGACY_CAMERA_RIG)
+    if not isinstance(source, str) or not source:
+        raise ValueError("invalid source camera_rig_revision")
+    if source != target_rig:
+        if not allow_migration:
+            raise ValueError(
+                f"camera rig changed from {source} to {target_rig}. "
+                "Supply --allow-camera-rig-migration for an explicit transfer."
+            )
+        warnings.warn(
+            f"Camera transfer from {source} to {target_rig}. "
+            "The frozen opener still sees the new views. Validate its first unload "
+            "and recalibrate the visual encoder before comparing match scores.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return source
 
 
 class PolicyPhase(IntEnum):
@@ -204,6 +229,8 @@ executed_action_policy = apply_executed_action_policy
 
 
 __all__ = [
+    "LEGACY_CAMERA_RIG",
+    "check_camera_transfer",
     "ACTION_POLICY",
     "FIELD_STRATEGY",
     "LEGACY_PROPRIO_DIM",

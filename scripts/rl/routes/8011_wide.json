@@ -1,0 +1,21 @@
+{
+  "auto_low": true,
+  "reverse": true,
+  "outside": 3.205,
+  "straight_end": -0.625,
+  "outer": 2.47,
+  "arc_depth": 0.035,
+  "inner": 1.78,
+  "reach": 0.66,
+  "return_radius": 0.8,
+  "end_angle": 152,
+  "stage": -2.11,
+  "guard": 0.91,
+  "unopposed": true,
+  "limit": 0.78,
+  "center_y": 0.55,
+  "center_end": 94,
+  "bay_x": 2.7,
+  "center_turn": 4,
+  "center_split": 1.73
+}

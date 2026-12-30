@@ -437,7 +437,7 @@ def main() -> None:
                     help="also write the gallery to runs/live_trace_<slot>.html so the dashboard "
                          "serves it at /trace?run=<slot> (default 'a'); empty '' to disable")
     ap.add_argument("--episode-len-s", type=float, default=90.0)
-    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_200.usd"))
+    ap.add_argument("--template", default=str(PROJECT_ROOT / "assets/rl/env_template_contact.usd"))
     ap.add_argument("--preload-prob", type=float, default=0.0)
     ap.add_argument("--spawn-under-trench", action="store_true",
                     help="required to eval a Stage-C policy from its true match start")

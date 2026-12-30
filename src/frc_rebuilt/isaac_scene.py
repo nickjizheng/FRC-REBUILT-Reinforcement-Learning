@@ -14,6 +14,11 @@ from typing import Any
 
 import numpy as np
 
+from frc_rebuilt.official_field import HUB_CENTER_Y_M, OfficialField, active_cache
+
+from frc_rebuilt.rollers import PHYSICS_HZ, step_frame
+from frc_rebuilt.rules import FUEL_MASS_NOMINAL_KG, FUEL_RADIUS_M, OFFICIAL_MATCH_FUEL
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FIELD_DIR = PROJECT_ROOT / "assets" / "fresh_frc" / "field"
@@ -58,13 +63,20 @@ HUB_WHITE_CHASE_HZ = 2.0
 
 
 class HubRouter:
-    """Runtime equivalent of the source scorer + four ``bs_out`` accelerators."""
+    """Measure top entry and throat crossings before modelling the four returns."""
 
     HUBS = {
-        "red": {"sensor_y": 3.269, "exit_y": 3.4706, "direction_y": -1.0},
-        "blue": {"sensor_y": -3.269, "exit_y": -3.4706, "direction_y": 1.0},
+        "red": {"sensor_y": 3.6449, "exit_y": 2.953, "direction_y": -1.0},
+        "blue": {"sensor_y": -3.6449, "exit_y": -2.953, "direction_y": 1.0},
     }
-    EXIT_X = (-0.4002, -0.1284, 0.1343, 0.3877)
+    # FIRST FE-2026 rev B, GE-26329. Use the base of the funnel as the
+    # sensor proxy, upstream of the unpowered counter hardware in the CAD.
+    RIM_Z = 1.8288
+    THROAT_Z = 1.4336
+    RIM_APOTHEM = .52997
+    THROAT_APOTHEM = .30263
+    EXIT_X = (-.40132, -.13373, .13373, .40132)
+    EXIT_Z = .87
     # Minimum time between two FUEL dropping out of the SAME exit chute, so a big
     # volley leaves the hub one ball at a time at a realistic rate (no jam).  With
     # four chutes this drains ~13 balls/s, faster than any shooter can feed them.
@@ -95,8 +107,8 @@ class HubRouter:
         self.pending: dict[int, tuple[float, str, int, float]] = {}
         self.exit_free_at: dict[tuple[str, int], float] = {}
         self.blocked_until_clear: set[int] = set()
-        # released balls watched until they physically clear the hub; a ball
-        # wedged in an exit chute (validated ~2.6% of releases) is re-released
+        # Legacy diagnostics still read and clear these counters. Once a
+        # return exits, no timeout can repossess it from a robot or pile.
         self.released_watch: dict[int, tuple[float, str]] = {}
         self.released = 0
         self.re_released = 0
@@ -111,13 +123,8 @@ class HubRouter:
         # (alliance, ball_index) appended each time a ball is credited. Behavior-neutral —
         # the env consumes/clears it; nothing here changes scoring, physics, or the GUI.
         self.score_events: list[tuple[str, int]] = []
-        # Funnel-entry gate: a FUEL is only capturable after it plausibly
-        # entered through the TOP funnel (seen high over the hub footprint or
-        # inside the core sensor box), never by being bulldozed underneath the
-        # structure.  RL evaluation exposed that exploit: an episode "scored"
-        # 3 FUEL it never possessed by squeezing balls under the hub into the
-        # z>=0.40 rescue windows.
-        self.funnel_entry: set[int] = set()
+        self.funnel_entry: dict[int, str] = {}
+        self._previous_positions: np.ndarray | None = None
         self.delays: list[float] = []
         self.release_intervals: list[float] = []
         self.demo_indices: list[int] = []
@@ -130,7 +137,7 @@ class HubRouter:
         if self.count < 2:
             return
         self.demo_indices = [self.count - 2, self.count - 1]
-        positions = np.asarray([[0.0, self.HUBS["red"]["sensor_y"], 0.98], [0.0, self.HUBS["blue"]["sensor_y"], 0.98]], dtype=np.float32)
+        positions = np.asarray([[0.0, self.HUBS["red"]["sensor_y"], self.RIM_Z + .35], [0.0, self.HUBS["blue"]["sensor_y"], self.RIM_Z + .35]], dtype=np.float32)
         indices = np.asarray(self.demo_indices, dtype=np.int32)
         self.view.set_world_poses(positions=positions, indices=indices)
         self.view.set_linear_velocities(np.zeros((2, 3), dtype=np.float32), indices=indices)
@@ -138,88 +145,51 @@ class HubRouter:
     def step(self, elapsed_s: float) -> None:
         positions, _ = self.view.get_world_poses()
         positions_np = self._numpy(positions)
-        velocities_np = self._numpy(self.view.get_linear_velocities())
+        previous = self._previous_positions
+        self._previous_positions = positions_np.copy()
         self.blocked_until_clear = {
-            index for index in self.blocked_until_clear
-            if not (float(positions_np[index, 2]) < 0.40 or abs(float(positions_np[index, 1])) < 2.70)
+            i for i in self.blocked_until_clear
+            if .40 <= positions_np[i, 2] <= self.RIM_Z and abs(positions_np[i, 1]) >= 2.70
         }
-        # ---- funnel-entry bookkeeping (see __init__ note) ----
-        z = positions_np[:, 2]
-        x_ok = np.abs(positions_np[:, 0]) <= 0.90
-        over_footprint = np.zeros(len(positions_np), dtype=bool)
-        core_box = np.zeros(len(positions_np), dtype=bool)
-        for hub in self.HUBS.values():
-            dy_all = np.abs(positions_np[:, 1] - hub["sensor_y"])
-            over_footprint |= x_ok & (dy_all <= 0.70) & (z >= 1.45)
-            core_box |= (
-                (np.abs(positions_np[:, 0]) <= 0.65)
-                & (dy_all <= 0.40)
-                & (z >= 0.60)
-                & (z <= 1.35)
-            )
-        for index in np.flatnonzero(over_footprint | core_box):
-            self.funnel_entry.add(int(index))
-        # flag expires once the ball is back on the floor away from the hubs
-        on_floor_outside = (z < 0.30) & (np.abs(positions_np[:, 1]) < 2.70)
-        for index in np.flatnonzero(on_floor_outside):
-            self.funnel_entry.discard(int(index))
-        # Anti-pile crowd rescue.  The wide continuous stream aims ~0.42 m
-        # outboard of the scorer sensor, so several FUEL can occupy the funnel
-        # mouth at once; a churning pile there never drops below the settled
-        # speed gate, and new arrivals bounce off it and out.  Anything buried
-        # at the bottom of a crowd has physically scored - vacuum the deepest
-        # excess (keep at most one 3-wide volley resident) regardless of speed.
-        crowd_capture: dict[int, str] = {}
-        for alliance, hub in self.HUBS.items():
-            mask = (
-                (np.abs(positions_np[:, 0]) <= 0.90)
-                & (np.abs(positions_np[:, 1] - hub["sensor_y"]) <= 0.65)
-                & (positions_np[:, 2] >= 0.40)
-                & (positions_np[:, 2] <= 1.60)
-            )
-            candidates = [
-                int(index) for index in np.flatnonzero(mask)
-                if int(index) not in self.pending
-                and int(index) not in self.blocked_until_clear
-                and int(index) in self.funnel_entry
-            ]
-            if len(candidates) > 3:
-                candidates.sort(key=lambda i: float(positions_np[i, 2]))
-                for index in candidates[: len(candidates) - 3]:
-                    crowd_capture[index] = alliance
-        for index, position in enumerate(positions_np):
-            if index in self.pending or index in self.blocked_until_clear:
-                continue
-            speed = float(np.linalg.norm(velocities_np[index]))
-            for alliance, hub in self.HUBS.items():
-                dy = abs(float(position[1]) - hub["sensor_y"])
-                # Primary capture window spans the whole funnel mouth including
-                # the aim-point strip at the back rim, PLUS a rescue for any
-                # ball moving slowly anywhere in the wider hub volume.  The
-                # rescue speed gate is loose (0.85 m/s) so jostling FUEL in a
-                # crowd still counts as arrived - only clean fly-throughs
-                # (apex speeds >1 m/s) stay airborne.
-                at_sensor = abs(float(position[0])) <= 0.70 and dy <= 0.55 and 0.45 <= float(position[2]) <= 1.42
-                settled = abs(float(position[0])) <= 0.90 and dy <= 0.65 and float(position[2]) >= 0.40 and speed < 0.85
-                if index not in self.funnel_entry:
-                    # never entered via the top funnel (e.g. pushed under the
-                    # structure by a robot) - not capturable, not scoreable
-                    continue
-                if at_sensor or settled or crowd_capture.get(index) == alliance:
-                    if not (at_sensor or settled):
-                        self.crowd_rescued += 1
+        if previous is not None:
+            dz = previous[:, 2] - positions_np[:, 2]
+            for i in list(self.funnel_entry):
+                if positions_np[i, 2] > self.RIM_Z:
+                    del self.funnel_entry[i]  # bounced back out
+            for height, apothem in ((self.RIM_Z, self.RIM_APOTHEM),
+                                     (self.THROAT_Z, self.THROAT_APOTHEM)):
+                down = (previous[:, 2] > height) & (positions_np[:, 2] <= height)
+                for index in map(int, np.flatnonzero(down)):
+                    if index in self.pending or index in self.blocked_until_clear:
+                        continue
+                    fraction = (previous[index, 2] - height) / dz[index]
+                    x, y, _ = previous[index] + fraction * (positions_np[index] - previous[index])
+                    alliance = "red" if y > 0 else "blue"
+                    dy = abs(y - self.HUBS[alliance]["sensor_y"])
+                    # Max projection onto the three opposing pairs of normals.
+                    radius = max(abs(x), .5 * abs(x) + math.sqrt(.75) * dy)
+                    fits = radius <= apothem - FUEL_RADIUS_M + .005
+                    if height == self.RIM_Z:
+                        if fits:
+                            self.funnel_entry[index] = alliance
+                        continue
+                    if self.funnel_entry.pop(index, None) != alliance or not fits:
+                        continue
                     delay = float(self.sample_delay(self.rng))
                     exit_index = int(self.sample_exit(self.rng))
                     self.pending[index] = (elapsed_s + delay, alliance, exit_index, delay)
                     self.detected += 1
                     if self._score_eligible(alliance, elapsed_s):
                         self.scored[alliance] += 1
-                        self.score_events.append((alliance, int(index)))
-                    holding = np.asarray([[9.0 + index * 0.002, 0.0, -2.0]], dtype=np.float32)
-                    indices = np.asarray([index], dtype=np.int32)
-                    self.view.set_world_poses(positions=holding, indices=indices)
-                    self.view.set_linear_velocities(np.zeros((1, 3), dtype=np.float32), indices=indices)
-                    break
+                        self.score_events.append((alliance, index))
+        # Keep the virtual counter queue separated and inside the stability
+        # guard's bounds. Releasing is the only off-field transport in play.
+        if self.pending:
+            from frc_rebuilt.rl.hygiene import pen_slots
+
+            indices = np.asarray(list(self.pending), dtype=np.int32)
+            self.view.set_world_poses(positions=pen_slots(indices), indices=indices)
+            self.view.set_linear_velocities(np.zeros((len(indices), 3), np.float32), indices=indices)
         ready = sorted(
             ((index, item) for index, item in self.pending.items() if item[0] <= elapsed_s),
             key=lambda kv: kv[1][0],
@@ -241,9 +211,7 @@ class HubRouter:
             self.release_intervals.append(interval)
             self.released += 1
             self.delays.append(delay)
-            self.released_watch[index] = (elapsed_s, alliance)
             del self.pending[index]
-        self._unstick_watchdog(elapsed_s, positions_np)
 
     def _score_eligible(self, alliance: str, elapsed_s: float) -> bool:
         """Official REBUILT scoring windows for a FUEL sensed at elapsed_s.
@@ -268,6 +236,8 @@ class HubRouter:
                 )
             )
         except Exception:
+            if getattr(self, "strict_eligibility", False):
+                raise
             return bool(self.active.get(alliance, True))
 
     def _release(self, index: int, alliance: str, exit_index: int) -> None:
@@ -277,7 +247,7 @@ class HubRouter:
             [[
                 self.EXIT_X[exit_index] + self.rng.uniform(-jitter, jitter),
                 hub["exit_y"] + self.rng.uniform(-0.010, 0.010),
-                1.02 + self.rng.uniform(-0.014, 0.014),
+                self.EXIT_Z + self.rng.uniform(-0.014, 0.014),
             ]],
             dtype=np.float32,
         )
@@ -303,27 +273,6 @@ class HubRouter:
         )
         self.view.set_angular_velocities(spin, indices=indices)
         self.blocked_until_clear.add(index)
-
-    def _unstick_watchdog(self, elapsed_s: float, positions_np: np.ndarray) -> None:
-        """Re-release balls that wedged in an exit chute instead of rolling out."""
-        stale = [
-            (index, alliance)
-            for index, (release_time, alliance) in self.released_watch.items()
-            if elapsed_s - release_time > 2.0
-        ]
-        if not stale:
-            return
-        velocities = self._numpy(self.view.get_linear_velocities())
-        for index, alliance in stale:
-            position = positions_np[index]
-            cleared = float(position[2]) < 0.3 or abs(float(position[1])) < 2.7
-            if cleared:
-                del self.released_watch[index]
-                continue
-            if float(np.linalg.norm(velocities[index])) < 0.05:
-                self._release(index, alliance, int(self.sample_exit(self.rng)))
-                self.re_released += 1
-                self.released_watch[index] = (elapsed_s, alliance)
 
     def stats(self) -> dict[str, Any]:
         return {
@@ -412,7 +361,7 @@ class SceneBuilder:
         self,
         stage: Any,
         debug_colliders: bool = False,
-        max_fuel: int = 456,
+        max_fuel: int = OFFICIAL_MATCH_FUEL,
         articulated_robot: bool = True,
         show_panels: bool = True,
         show_turret: bool = True,
@@ -434,16 +383,25 @@ class SceneBuilder:
         self.hub_light_prims: dict[str, dict[str, list[Any]]] = {}
         self.hub_light_shaders: dict[str, list[Any]] = {}
         self.hub_light_state: dict[str, str] = {}
-        self.stats: dict[str, int] = {}
+        field_cache = active_cache()
+        self.official_field = OfficialField.load(field_cache) if field_cache else None
+        self.stats: dict[str, int] = {"first_welded_field": int(self.official_field is not None)}
 
-    def _mesh(self, path: str, triangles: np.ndarray, color: tuple[float, float, float, float], collision: bool = False) -> Any:
+    def _mesh(self, path: str, triangles: np.ndarray, color: tuple[float, float, float, float],
+              collision: bool = False, *, faces: np.ndarray | None = None) -> Any:
         UsdGeom, UsdPhysics, Gf, Vt = self.UsdGeom, self.UsdPhysics, self.Gf, self.Vt
         triangles = np.asarray(triangles, dtype=np.float32)
         mesh = UsdGeom.Mesh.Define(self.stage, path)
         flat = triangles.reshape(-1, 3)
         mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(flat))
-        mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(triangles), 3, dtype=np.int32)))
-        mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(np.arange(len(flat), dtype=np.int32)))
+        if faces is None:
+            indices = np.arange(len(flat), dtype=np.int32)
+        else:
+            # Preserve the tessellated CAD dimensions, including hard panel edges.
+            mesh.CreateSubdivisionSchemeAttr("none")
+            indices = np.ascontiguousarray(faces, dtype=np.int32).reshape(-1)
+        mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(indices) // 3, 3, dtype=np.int32)))
+        mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(indices))
         mesh.CreateDoubleSidedAttr(True)
         mesh.CreateDisplayColorPrimvar(UsdGeom.Tokens.constant).Set([Gf.Vec3f(*color[:3])])
         mesh.CreateDisplayOpacityPrimvar(UsdGeom.Tokens.constant).Set([float(color[3])])
@@ -504,30 +462,36 @@ class SceneBuilder:
         ]
 
     def build_hub_lights(
-        self, triangles: np.ndarray, visuals: list[dict[str, Any]]
+        self, triangles: np.ndarray | None = None, visuals: list[dict[str, Any]] | None = None,
+        *, diffusers: dict[str, list[np.ndarray]] | None = None,
     ) -> None:
-        """Author the source's exact four Lit and four Unlit meshes per HUB."""
+        """Use the CAD diffusers or original light bars as switchable HUB lights."""
 
         total_triangles = 0
         for alliance in ("red", "blue"):
             self.hub_light_prims[alliance] = {"lit": [], "unlit": []}
             self.hub_light_shaders[alliance] = []
             for state in ("Lit", "Unlit"):
-                source_items = self._hub_light_source_items(visuals, alliance, state)
+                if diffusers is not None:
+                    parts = [(block, ()) for block in diffusers[alliance]]
+                else:
+                    assert visuals is not None and triangles is not None
+                    parts = []
+                    for item in self._hub_light_source_items(visuals, alliance, state):
+                        start, count = int(item["triangle_start"]), int(item["triangle_count"])
+                        parts.append((unity_to_usd(triangles[start:start + count]), item["rgba"]))
                 # Sort around the HUB perimeter so the transition white chase
                 # advances spatially rather than following Unity object names.
                 blocks = []
-                hub_y = 3.65 if alliance == "red" else -3.65
-                for item in source_items:
-                    start, count = int(item["triangle_start"]), int(item["triangle_count"])
-                    block = unity_to_usd(triangles[start:start + count])
+                hub_y = HUB_CENTER_Y_M if alliance == "red" else -HUB_CENTER_Y_M
+                for block, rgba in parts:
                     center = block.reshape(-1, 3).mean(axis=0)
                     angle = math.atan2(float(center[1]) - hub_y, float(center[0]))
-                    blocks.append((angle, block, item))
+                    blocks.append((angle, block, rgba))
                 blocks.sort(key=lambda value: value[0])
                 key = state.lower()
-                for index, (_, block, item) in enumerate(blocks):
-                    source_color = tuple(float(value) for value in item["rgba"])
+                for index, (_, block, rgba) in enumerate(blocks):
+                    source_color = tuple(float(value) for value in rgba)
                     expected = FRC_HUB_LIGHT_COLORS[
                         alliance if state == "Lit" else "unlit"
                     ]
@@ -626,6 +590,19 @@ class SceneBuilder:
         key.AddRotateXYZOp().Set(Gf.Vec3f(42, -28, -24))
 
     def build_field_visuals(self) -> None:
+        field = self.official_field
+        if field is not None:
+            diffusers: dict[str, list[np.ndarray]] = {"red": [], "blue": []}
+            for name, color, points, faces in field.meshes():
+                side = name.split("_")[0]
+                if side in diffusers:
+                    diffusers[side].append(points[faces])
+                    continue
+                prim = self._mesh(f"/World/FieldVisual/{name}", points, color, faces=faces)
+                self.UsdShade.MaterialBindingAPI.Apply(prim).Bind(self._preview_material(name, color))
+            self.build_hub_lights(diffusers=diffusers)
+            self.stats.update(visual_groups=len(field.groups), visible_triangles=len(field.faces))
+            return
         data = np.load(FIELD_DIR / "field_meshes.npz")
         triangles = data["render_triangles"]
         visuals = json.loads((FIELD_DIR / "visuals.json").read_text(encoding="utf-8"))
@@ -647,6 +624,30 @@ class SceneBuilder:
         self.stats["visible_triangles"] = sum(sum(len(block) for block in blocks) for blocks in grouped.values())
 
     def build_field_collisions(self) -> None:
+        field = self.official_field
+        if field is not None:
+            # The field-wide automatic contact margin generated contacts up
+            # to 65 mm away, including phantom impacts on a folded hopper
+            # 32 mm below the arm. Keep the original floor and HUB settings.
+            faces, arms = field.split_trench_arms()
+            color = (0.1, 0.8, 0.15, 0.15)
+            visibility = "inherited" if self.debug_colliders else "invisible"
+            prim = self._mesh(
+                "/World/FieldCollision", field.points, color, collision=True, faces=faces,
+            )
+            prim.GetAttribute("visibility").Set(visibility)
+            indices, remap = np.unique(arms.ravel(), return_inverse=True)
+            arm_prim = self._mesh(
+                "/World/TrenchArms", field.points[indices], color,
+                collision=True, faces=remap.reshape(-1, 3),
+            )
+            arm_prim.GetAttribute("visibility").Set(visibility)
+            contact = self.PhysxSchema.PhysxCollisionAPI.Apply(arm_prim)
+            contact.CreateContactOffsetAttr(.003)
+            contact.CreateRestOffsetAttr(0.)
+            self.stats["trench_arm_triangles"] = len(arms)
+            self.stats["static_collision_triangles"] = field.collision_faces
+            return
         collider_data = np.load(FIELD_DIR / "field_meshes.npz")["collider_triangles"]
         colliders = json.loads((FIELD_DIR / "colliders.json").read_text(encoding="utf-8"))
         blocks: list[np.ndarray] = []
@@ -679,28 +680,39 @@ class SceneBuilder:
         try:
             physx = self.PhysxSchema.PhysxMaterialAPI.Apply(material.GetPrim())
             physx.CreateCompliantContactStiffnessAttr(40000.0)
-            physx.CreateCompliantContactDampingAttr(1200.0)
+            physx.CreateCompliantContactDampingAttr(140.0)
         except Exception as exc:  # pragma: no cover - schema availability guard
             print(f"compliant fuel contacts unavailable: {exc}", flush=True)
         return material
 
     def build_fuel(self) -> None:
         UsdGeom, UsdPhysics, Gf = self.UsdGeom, self.UsdPhysics, self.Gf
-        colliders = json.loads((FIELD_DIR / "colliders.json").read_text(encoding="utf-8"))
-        candidates = [item for item in colliders if item["type"] == "SphereCollider" and item["level"] in {"level75", "level76"} and "fuel" in item["path"].lower()]
+        if self.official_field is not None:
+            centers = self.official_field.fuel[:self.max_fuel]
+            preload_pool = list(range(408, min(len(centers), 456)))
+        else:
+            colliders = json.loads((FIELD_DIR / "colliders.json").read_text(encoding="utf-8"))
+            candidates = [item for item in colliders if item["type"] == "SphereCollider"
+                          and item["level"] in {"level75", "level76"}
+                          and "fuel" in item["path"].lower()][:self.max_fuel]
+            centers = [unity_to_usd(np.asarray(item["center"])) for item in candidates]
+            preload_pool = [i for i, item in enumerate(candidates) if "preload" in item["path"].lower()]
         material = self._physics_material()
         fuel_look = self._preview_material("fuel", (0.94, 0.69, 0.035, 1.0))
-        for index, item in enumerate(candidates[: self.max_fuel]):
+        for index, center in enumerate(centers):
             sphere = UsdGeom.Sphere.Define(self.stage, f"/World/Fuel/Fuel_{index:03d}")
-            sphere.CreateRadiusAttr(float(item["radius"]))
-            sphere.AddTranslateOp().Set(Gf.Vec3d(*map(float, unity_to_usd(np.asarray(item["center"], dtype=np.float32)))))
+            sphere.CreateRadiusAttr(FUEL_RADIUS_M)
+            sphere.AddTranslateOp().Set(Gf.Vec3d(*map(float, center)))
             sphere.CreateDisplayColorPrimvar(UsdGeom.Tokens.constant).Set([Gf.Vec3f(0.94, 0.69, 0.035)])
             prim = sphere.GetPrim()
             UsdPhysics.CollisionAPI.Apply(prim)
             body = UsdPhysics.RigidBodyAPI.Apply(prim)
             body.CreateRigidBodyEnabledAttr(True)
             mass = UsdPhysics.MassAPI.Apply(prim)
-            mass.CreateMassAttr(0.08)
+            mass.CreateMassAttr(FUEL_MASS_NOMINAL_KG)
+            contact = self.PhysxSchema.PhysxCollisionAPI.Apply(prim)
+            contact.CreateContactOffsetAttr(.003)
+            contact.CreateRestOffsetAttr(0.)
             fuel_body = self.PhysxSchema.PhysxRigidBodyAPI.Apply(prim)
             fuel_body.CreateSolverPositionIterationCountAttr(4)
             fuel_body.CreateSolverVelocityIterationCountAttr(1)
@@ -715,21 +727,15 @@ class SceneBuilder:
         # Formal preload sourcing (manual 6.3.3): our eight come from the
         # 48-ball neutral staging grid ("a FUEL not pre-loaded in a ROBOT is
         # staged in the NEUTRAL ZONE") - the other 40 stay staged mid-field.
-        # Take the two full grid columns nearest our spawn so the remaining
-        # stack stays rectangular; depot/row/warehouse FUEL is never touched.
-        preload_pool = [
-            (index, item)
-            for index, item in enumerate(candidates[: self.max_fuel])
-            if "preload" in item["path"].lower()
-        ]
-        preload_pool.sort(key=lambda pair: -float(pair[1]["center"][0]))
-        self.preload_fuel_indices = [index for index, _ in preload_pool[:8]]
+        # Reduced-size templates can omit the dedicated 48-ball pool.
+        if self.official_field is not None and len(preload_pool) < 8:
+            preload_pool.extend(range(min(len(centers), 360)))
+        preload_pool.sort(key=lambda i: -float(centers[i][0]))
+        self.preload_fuel_indices = preload_pool[:8]
         self.stats["fuel_preload_pool"] = len(preload_pool)
-        # Source levels 75 and 76 contribute 408 field and 48 preload bodies.
-        # Loading eight into this robot moves existing bodies;
-        # it does not create or delete FUEL.
+        # Loading this robot moves existing bodies.
         self.stats["fuel_total_frc"] = len(self.ball_prims)
-        staged_robot_count = min(8, len(self.ball_prims))
+        staged_robot_count = len(self.preload_fuel_indices)
         self.stats["fuel_robot_preloaded"] = staged_robot_count
         self.stats["fuel_field_at_start"] = (
             len(self.ball_prims) - staged_robot_count
@@ -874,20 +880,10 @@ class SceneBuilder:
         scene.CreateGravityDirectionAttr(Gf.Vec3f(0, 0, -1))
         scene.CreateGravityMagnitudeAttr(9.81)
         physx = PhysxSchema.PhysxSceneAPI.Apply(scene.GetPrim())
-        # Scene CCD flag ON, but only bodies that opt in pay for sweeps: the
-        # robot chassis + mechanism links enable per-body CCD (they cross
-        # several centimetres per 60 Hz step and the detailed colliders keep
-        # 4 mm contact envelopes, so hard wall/hub hits used to interpenetrate
-        # or tunnel).  All 456 FUEL stay non-CCD - the old full-field sweep
-        # cost does not return.
+        # Short substeps resolve compliant roller contacts and fast FUEL.
         physx.CreateEnableCCDAttr(True)
         physx.CreateEnableEnhancedDeterminismAttr(False)
-        # 60 Hz (was 250): 250 steps/s could not run real-time with the ball
-        # field.  The GUI SimulationContext uses a matching 1/60 dt.
-        physx.CreateTimeStepsPerSecondAttr(60)
-        # GPU dynamics at 60 Hz: parallel-solve the ball field on the RTX GPU.
-        # (At 250 Hz the per-step CPU<->GPU sync dominated; at 60 Hz there are 4x
-        # fewer syncs, so the GPU parallel solve wins for the many-body field.)
+        physx.CreateTimeStepsPerSecondAttr(PHYSICS_HZ)
         physx.CreateEnableGPUDynamicsAttr(True)
         physx.CreateBroadphaseTypeAttr("GPU")
         physx.CreateGpuFoundLostPairsCapacityAttr(2097152)
@@ -1046,38 +1042,21 @@ class _RLPolicyDriver:
         if self.start_extended:
             controller.snap_storage_state(True)
 
-    # -- obs helpers (verbatim from scripts/rl/play_full_gui.py) --------------
     @staticmethod
     def _to_policy_frames(rgb: np.ndarray) -> np.ndarray:
-        """(N, C_cam, 360, 640, 3) uint8 -> (N, 9, 90, 160) uint8 (4x downsample);
-        byte-identical to train_drqv2.to_policy_frames."""
-        small = rgb[:, :, ::4, ::4, :]
-        n, cams, h, w, c = small.shape
-        return small.transpose(0, 1, 4, 2, 3).reshape(n, cams * c, h, w).copy()
+        from frc_rebuilt.rl.camera import to_policy_frames
 
-    def _read_frames(self) -> tuple[np.ndarray, float]:
-        """Stack the 3 cameras into (1, 3, 360, 640, 3) uint8 in training order
-        and return (frames, min per-camera colour std) -- the readiness signal,
-        same >1.0 threshold vec_env uses to gate its first observation."""
-        tiles = []
-        min_std = np.inf
-        for name in self.camera_order:
-            rgba = np.asarray(self.cameras[name].get_rgba())
-            if rgba.size and rgba.ndim == 3:
-                rgb = rgba[..., :3].astype(np.uint8)
-                min_std = min(min_std, float(rgb.std()))
-            else:
-                rgb = np.zeros((self.resolution[1], self.resolution[0], 3), np.uint8)
-                min_std = 0.0
-            tiles.append(rgb)
-        frames = np.stack(tiles, axis=0)[None, ...]  # (1, 3, 360, 640, 3)
-        return frames, (0.0 if not np.isfinite(min_std) else min_std)
+        return to_policy_frames(rgb)
 
-    def _build_proprio(self, controller, now_s: float) -> np.ndarray:
-        """Reconstruct the 22-D non-privileged proprio EXACTLY as vec_env._observe,
-        from controller state.  Noise is omitted (deterministic eval) and blue
-        score is 0.0 (the HubRouter that owns it is a main() local, unreachable
-        from the controller -- a documented, minor fidelity gap)."""
+    def _read_frames(self) -> tuple[np.ndarray | None, float]:
+        from frc_rebuilt.rl.camera import read_gui_frames
+
+        return read_gui_frames(
+            self.cameras, self.camera_order, self.resolution, ready=self.ready, sim=self.sim
+        )
+
+    def _build_proprio(self, controller, now_s: float, *, blue_score: int) -> np.ndarray:
+        """Use the same chassis pose and blue score as the vector environment."""
         position, _quat = controller.chassis_pose()
         yaw = controller.chassis_yaw()
         linear, yaw_rate = controller.chassis_velocity()
@@ -1110,7 +1089,7 @@ class _RLPolicyDriver:
                             else 1.0
                         ),
                         float(controller.shots_fired) / 20.0,
-                        0.0,  # blue score / 20 -- unreachable (see docstring)
+                        blue_score / 20.0,
                     ],
                     np.float32,
                 ),
@@ -1151,19 +1130,19 @@ class _RLPolicyDriver:
         )
 
     # -- per-control-frame step (replaces controller.update in policy mode) ---
-    def step(self, controller, fuel_view, now_s: float) -> dict[str, Any]:
+    def step(self, controller, fuel_view, now_s: float, *, blue_score: int) -> dict[str, Any]:
         """Read cameras -> build obs -> act (10 Hz, cached between) -> apply the
         drive + shooter-FSM control block -> delegate to controller.update.
         Returns the same status dict controller.update returns (for the HUD)."""
         self.calls += 1
-        frames, min_std = self._read_frames()
-        # Gate on real camera content before acting (same >1.0 std as vec_env).
-        # With the --policy render fix (sim.step(render=True)) the annotators warm
-        # within a few frames; until then the robot idles (never acts on black).
+        # Read back only for policy actions, keeping control at 30 Hz.
+        if not self.ready or self.calls % 3 == 1:
+            frames, min_std = self._read_frames()
         if not self.ready:
-            if min_std > 1.0:
+            if frames is not None:
                 self.ready = True
                 print(f"POLICY_CAMERAS_READY call={self.calls} std={min_std:.1f}", flush=True)
+                self.calls = 1  # act immediately on the first valid observation
             else:
                 self.black_calls += 1
                 if self.black_calls > 300 and not self.warned_black:
@@ -1182,7 +1161,7 @@ class _RLPolicyDriver:
         # and reuse the cached action in between (the vec_env action-repeat).
         if self.calls % 3 == 1:
             pf = self._to_policy_frames(frames)
-            proprio = self._build_proprio(controller, now_s)
+            proprio = self._build_proprio(controller, now_s, blue_score=blue_score)
             if self.prefix_agent is not None:
                 from frc_rebuilt.rl.policy_v2 import (
                     LEGACY_PROPRIO_DIM,
@@ -1302,8 +1281,8 @@ def _parse_gui_intake_substeps(value: str) -> int:
 
 def _parse_gui_camera_views(value: str) -> int:
     views = int(value)
-    if not 0 <= views <= 3:
-        raise argparse.ArgumentTypeError("must be between 0 and 3")
+    if not 0 <= views <= 4:
+        raise argparse.ArgumentTypeError("must be between 0 and 4")
     return views
 
 
@@ -1312,6 +1291,31 @@ def _parse_gui_render_hz(value: str) -> int:
     if render_hz not in (15, 20, 30, 60):
         raise argparse.ArgumentTypeError("must be one of 15, 20, 30, or 60")
     return render_hz
+
+
+def _restart_gui_clock(router, controller, elapsed: float) -> None:
+    """Restart the score clock without freezing in-flight returns or the shooter."""
+    router.scored = {"red": 0, "blue": 0}
+    router.score_events.clear()
+    router.pending = {
+        i: (t - elapsed, side, outlet, delay)
+        for i, (t, side, outlet, delay) in router.pending.items()
+    }
+    router.exit_free_at = {k: t - elapsed for k, t in router.exit_free_at.items()}
+    if controller is not None:
+        controller.last_shot_time -= elapsed
+        controller.state_machine.last_feed_time -= elapsed
+
+
+def _fuel_label(total: int, carried: int, returning: int) -> str:
+    return (f"FUEL {total}   |   field {total - carried - returning}   "
+            f"robot {carried}   in HUB {returning}")
+
+
+def _storage_label(position: float, phase: str) -> str:
+    if phase == "FEEDER_STAGING":
+        return "FOLD PENDING"
+    return "EXTENDED" if position > .9 else "COMPACT" if position < .1 else "MOVING"
 
 
 def _sleep_until_realtime(
@@ -1338,13 +1342,7 @@ def _step_gui_intake(
     dt_s: float,
     substeps: int,
 ) -> int:
-    """Advance the existing intake more often without changing training physics.
-
-    This helper is used only by the monolithic local full-match GUI.  Each
-    substep retains the controller's normal three-lane, clearance, jamming, and
-    60-ball pressure guards; it simply lets a captured ball traverse more than
-    one conveyor waypoint during a 30 Hz GUI control tick.
-    """
+    """Compatibility polls only. Only a real PhysX step advances the rollers."""
     if not 1 <= int(substeps) <= 3:
         raise ValueError("GUI intake substeps must be between 1 and 3")
     return sum(
@@ -1357,15 +1355,15 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the high-fidelity FRC REBUILT Isaac scene")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--frames", type=int, default=0, help="0 keeps the interactive viewer open")
-    parser.add_argument("--max-fuel", type=int, default=456, help="dynamic field FUEL bodies (full field = 456)")
+    parser.add_argument("--max-fuel", type=int, default=OFFICIAL_MATCH_FUEL, help="dynamic field FUEL bodies (full field = 504)")
     parser.add_argument(
         "--gui-intake-substeps",
         type=_parse_gui_intake_substeps,
         default=1,
         metavar="N",
-        help="local full-match GUI only: advance the unchanged intake N times "
-        "per 30 Hz control tick (1 = training-physics parity, 2 = recommended "
-        "faster intake, maximum 3)",
+        help="Repeat read-only intake observations N times "
+        "per 30 Hz control tick (legacy option, does not speed up "
+        "the motors, maximum 3)",
     )
     parser.add_argument(
         "--gui-camera-views",
@@ -1373,7 +1371,7 @@ def parse_args() -> argparse.Namespace:
         default=3,
         metavar="N",
         help="number of onboard camera windows (default 3: intake, shooter, "
-        "and navigation)",
+        "and navigation). Select 4 to include the right-side sensor.",
     )
     parser.add_argument(
         "--gui-render-hz",
@@ -1381,7 +1379,7 @@ def parse_args() -> argparse.Namespace:
         default=60,
         metavar="HZ",
         help="GUI display target: 15, 20, 30, or 60 FPS; physics always "
-        "remains fixed at 60 Hz (default 60)",
+        "remains fixed at 240 Hz (default render rate 60)",
     )
     parser.add_argument(
         "--no-realtime",
@@ -1461,6 +1459,10 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="optional USD export path (omitted by default to avoid an ~80 MB cache)",
     )
+    parser.add_argument(
+        "--shot-log", type=Path,
+        help="Per-ball JSONL events. Defaults to shot_telemetry.jsonl beside --stats in manual GUI.",
+    )
     parser.add_argument("--stats", type=Path, default=PROJECT_ROOT / "runs" / "scene_stats.json")
     return parser.parse_args()
 
@@ -1470,17 +1472,20 @@ def main() -> None:
     # Prevent Kit from interpreting this script's --frames/--max-fuel flags.
     sys.argv = [sys.argv[0]]
     from isaacsim import SimulationApp
+    from frc_rebuilt.rl.camera import CAMERA_KIT_ARGS
 
+    use_policy_cameras = args.policy is not None or os.environ.get("FRC_FEED_CAMERAS") == "1"
     app = SimulationApp(
         {
             "headless": args.headless,
             "width": args.render_width,
             "height": args.render_height,
             "multi_gpu": False,
+            "extra_args": list(CAMERA_KIT_ARGS) if use_policy_cameras else [],
         }
     )
     print("FRC_REBUILT_APP_READY", app.is_running(), flush=True)
-    # Fabric keeps all 456 moving FUEL transforms on the fast scene delegate.
+    # Fabric keeps all moving FUEL transforms on the fast scene delegate.
     # Onboard GUI views use GPU viewports directly (not CPU RGB annotators), so
     # they are compatible with updateToUsd=False and avoid a per-frame readback.
     if not args.headless:
@@ -1575,6 +1580,12 @@ def main() -> None:
             "auto_fuel": None,         # AUTO snapshot {"red": n, "blue": n}
         }
         match_ref = {"t0": 0.0}  # mutable so the dashboard RESET button can restart
+        from frc_rebuilt.shot_telemetry import ShotTelemetry
+
+        shot_log = args.shot_log
+        if shot_log is None and not args.headless and args.policy is None:
+            shot_log = args.stats.parent / "shot_telemetry.jsonl"
+        telemetry = ShotTelemetry(shot_log)
         last_status: dict[str, Any] = {}
         target_reason = "auto"
         status_window = None
@@ -1610,10 +1621,12 @@ def main() -> None:
 
             def reset_match() -> None:
                 # restart the REBUILT match clock and per-match scoring
+                elapsed = max(0.0, sim.current_time - match_ref["t0"])
+                _restart_gui_clock(router, controller, elapsed)
+                telemetry.reset()
                 match_ref["t0"] = sim.current_time
                 controls["first_inactive"] = None
                 controls["auto_fuel"] = None
-                router.scored = {"red": 0, "blue": 0}
 
             def declutter_isaac_ui() -> None:
                 """Hide Isaac's default panels: viewport + dashboard only."""
@@ -1645,7 +1658,7 @@ def main() -> None:
             status_window = ui.Window(
                 "Competition Robot",
                 width=430,
-                height=560,
+                height=590,
                 visible=True,
                 dockPreference=ui.DockPreference.LEFT,
             )
@@ -1669,13 +1682,12 @@ def main() -> None:
                         "FUEL scored   RED 0   BLUE 0", style={"font_size": 22}
                     )
                     status_labels["fuel_inventory"] = ui.Label(
-                        f"FRC FUEL total {stats.get('fuel_total_frc', 0)}  |  "
-                        f"field {stats.get('fuel_field_at_start', 0)} + "
-                        f"robot {stats.get('fuel_robot_preloaded', 0)}",
+                        _fuel_label(stats["fuel_total_frc"], stats["fuel_robot_preloaded"], 0),
                         style={"font_size": 16},
                     )
                     ui.Spacer(height=6)
-                    status_labels["robot"] = ui.Label("Robot COMPACT | intake OFF | hopper 8")
+                    status_labels["pose"] = ui.Label("Reading chassis pose...")
+                    status_labels["robot"] = ui.Label("COMPACT | intake OFF")
                     status_labels["performance"] = ui.Label(
                         f"REALTIME LOCK {'OFF' if args.no_realtime else 'ON'} | "
                         f"render target {args.gui_render_hz} FPS | "
@@ -1702,7 +1714,7 @@ def main() -> None:
                             mouse_pressed_fn=ferry_press,
                             mouse_released_fn=ferry_release,
                         )
-                    ui.Button("RESET MATCH", clicked_fn=reset_match, height=30)
+                    ui.Button("RESET CLOCK AND SCORE", clicked_fn=reset_match, height=30)
             declutter_isaac_ui()
 
         fuel_view = RigidPrim("/World/Fuel/Fuel_.*", reset_xform_properties=False)
@@ -1712,7 +1724,7 @@ def main() -> None:
             robot_view = RigidPrim("/World/Robot/LegacyRobot", reset_xform_properties=False)
         # 60 Hz physics for a real-time interactive GUI (headless validation keeps
         # its own 250 Hz SimulationContext for shot fidelity).
-        sim = SimulationContext(physics_dt=1 / 60, rendering_dt=1 / 60, stage_units_in_meters=1.0)
+        sim = SimulationContext(physics_dt=1 / PHYSICS_HZ, rendering_dt=1 / 60, stage_units_in_meters=1.0)
         sim.reset()
         fuel_view.initialize()
         controller = None
@@ -1761,6 +1773,7 @@ def main() -> None:
                     prefix_checkpoint=args.policy_prefix,
                     stage_d_first_inactive=args.stage_d_first_inactive,
                 )
+                policy.sim = sim
                 policy.attach(controller)
         else:
             robot_view.initialize()
@@ -1772,7 +1785,7 @@ def main() -> None:
             from omni.kit.viewport.utility import create_viewport_window
             from pxr import Sdf
             from frc_rebuilt.competition_robot import (
-                CAMERA_BASELINE_NAMES as _CAM_NAMES,
+                CAMERA_SURROUND_NAMES as _CAM_NAMES,
                 CAMERA_PRIM_PATHS as _CAM_PATHS,
             )
 
@@ -1788,22 +1801,31 @@ def main() -> None:
                 except Exception:
                     pass
 
+            # Fit all requested views along the bottom of the actual viewport.
+            # Leave the controls on the left unobstructed at laptop resolutions.
+            _main_view = ui.Workspace.get_window("Viewport")
+            _view_w = int(_main_view.width) if _main_view and _main_view.width > 640 else 1400
+            _view_h = int(_main_view.height) if _main_view and _main_view.height > 400 else 780
+            _n_views = max(1, args.gui_camera_views)
+            _cam_w = min(480, max(180, (_view_w - 480) // _n_views - 8))
+            _cam_h = round(_cam_w * 9 / 16) + 42
+            _cam_y = max(0, _view_h - _cam_h - 20)
             for _index, _cam_name in enumerate(
                 _CAM_NAMES[: args.gui_camera_views]
             ):
                 try:
                     _title = f"Viewport {_cam_name.title()}"
-                    _x = 440 + _index * (GUI_CAMERA_RENDER[0] + 12)
+                    _x = _view_w - (_n_views - _index) * (_cam_w + 8)
                     _viewport = create_viewport_window(
                         name=_title,
-                        width=GUI_CAMERA_RENDER[0],
-                        height=GUI_CAMERA_RENDER[1],
+                        width=_cam_w,
+                        height=_cam_h,
                         position_x=_x,
-                        position_y=680,
+                        position_y=_cam_y,
                         camera_path=Sdf.Path(_CAM_PATHS[_cam_name]),
                     )
                     _viewport.position_x = _x
-                    _viewport.position_y = 680
+                    _viewport.position_y = _cam_y
                     _viewport.viewport_api.resolution = GUI_CAMERA_RENDER
                     _viewport.viewport_api.camera_path = Sdf.Path(
                         _CAM_PATHS[_cam_name]
@@ -1951,7 +1973,8 @@ def main() -> None:
                         controls["hold"] = False
                     elif event.input == keyboard_input.F:
                         controls["ferry"] = False
-                return True
+                # Space is fire here. Do not also toggle the Kit timeline.
+                return event.input != keyboard_input.SPACE
 
             kbd_sub = carb.input.acquire_input_interface().subscribe_to_keyboard_events(
                 omni.appwindow.get_default_app_window().get_keyboard(), _on_keyboard
@@ -1991,15 +2014,26 @@ def main() -> None:
         _render_interval = max(1, round(60 / args.gui_render_hz))
         _rendered_frames = 0
         _skipped_render_frames = 0
+        _last_display = _perf_wall0
+        _pace_origin = _perf_wall0
         _realtime = not args.no_realtime
         print(
-            f"FRC_REBUILT_REALTIME enabled={_realtime} physics_hz=60 "
+            f"FRC_REBUILT_REALTIME enabled={_realtime} physics_hz={PHYSICS_HZ} "
             f"render_target_hz={args.gui_render_hz} "
             f"camera_views={args.gui_camera_views} "
             f"resolution={args.render_width}x{args.render_height}",
             flush=True,
         )
         while app.is_running() and (args.frames <= 0 or frame < args.frames):
+            # A paused timeline still needs Kit events (including close and
+            # resume). Never advance the policy or batch stale controls here.
+            if not args.headless and not sim.is_playing():
+                if sim.is_stopped():
+                    break
+                sim.render()
+                _time.sleep(.01)
+                _pace_origin = _time.perf_counter() - (sim.current_time - _perf_sim0)
+                continue
             if not args.no_autopilot and not articulated and frame % 2 == 0:
                 # legacy single-rigid-body fallback (--compound-robot)
                 robot_position, _ = robot_view.get_world_poses()
@@ -2014,22 +2048,15 @@ def main() -> None:
                 velocity_np[:, 0] = np.clip((1.52 - robot_position_np[:, 0]) * 2.5, -0.8, 0.8)
                 velocity_np[:, 1] = 1.05 * drive_direction
                 robot_view.set_linear_velocities(velocity_np)
-            # step(render=True) runs a full Kit update: with rendering_dt=1/60 and
-            # TimeStepsPerSecond=250 it advances FOUR 0.004 s physics steps (16 ms),
-            # not one, which would create a 1.75x clock skew in GUI mode.
-            # Always advance physics by exactly one dt and refresh the viewport with
-            # sim.render(), which steps zero physics.
             _t = _time.perf_counter()
             # KEY POLICY FIX: the onboard RGB camera annotators are fed ONLY by a
             # full-Kit update (render=True); the manual GUI's bare sim.render()
-            # (below) leaves them black (vec_env.py:461).  The PhysX scene is 60 Hz
-            # (CreateTimeStepsPerSecondAttr(60)) == rendering_dt=1/60, so render=True
-            # still advances EXACTLY one 1/60 physics step -- no clock skew here.
+            # (below) leaves them black (vec_env.py:461).
             # Gated on --policy; the manual sim keeps its untouched render path.
             # FRC_FEED_CAMERAS=1 takes the same full-Kit-update path without
             # --policy, for external drivers that patch controller.update and
             # need the onboard RGB annotators fed (scripts/rl/play_stage_d_gui.py).
-            sim.step(render=(policy is not None or _feed_cameras))
+            step_frame(sim, render=(policy is not None or _feed_cameras))
             _perf["step"] += _time.perf_counter() - _t
             if (
                 policy is None
@@ -2039,12 +2066,19 @@ def main() -> None:
             ):
                 # Drop only display frames when RTX rendering falls behind.
                 # Physics and controls still execute at every fixed 60 Hz step.
-                _wall_elapsed = _time.perf_counter() - _perf_wall0
+                _now = _time.perf_counter()
+                _wall_elapsed = _now - _pace_origin
                 _sim_elapsed = sim.current_time - _perf_sim0
                 _behind_s = _wall_elapsed - _sim_elapsed
-                if not _realtime or _behind_s <= (1.0 / 60.0):
+                # Bound catch-up. Never starve the Windows event loop even
+                # when a heavy contact load exceeds the real-time budget.
+                if _behind_s > .25:
+                    _pace_origin += _behind_s
+                    _behind_s = 0.
+                if not _realtime or _behind_s <= (1.0 / 60.0) or _now - _last_display >= .10:
                     _t = _time.perf_counter()
                     sim.render()
+                    _last_display = _time.perf_counter()
                     _perf["render"] += _time.perf_counter() - _t
                     _rendered_frames += 1
                 else:
@@ -2157,7 +2191,9 @@ def main() -> None:
                         # POLICY MODE: read cameras -> build obs -> act (10 Hz) ->
                         # apply drive/shooter -> delegate to controller.update.
                         # Bypasses manual teleop entirely.
-                        last_status = policy.step(controller, fuel_view, elapsed_sim)
+                        last_status = policy.step(
+                            controller, fuel_view, elapsed_sim, blue_score=router.scored["blue"]
+                        )
                     else:
                         # Human teleop overrides autopilot driving; the shooter FSM
                         # still auto-aims/fires (its speed gate holds fire until you
@@ -2177,6 +2213,7 @@ def main() -> None:
                                 else "score"
                             ),
                         )
+                        telemetry.update(elapsed_sim, controller, last_status, router)
                     _perf["control"] += _time.perf_counter() - _tc
             if not args.headless and frame == 30:
                 declutter_isaac_ui()  # catch panels that appear after startup
@@ -2207,7 +2244,7 @@ def main() -> None:
                 if sandbox_ui:
                     status_labels["clock"].text = "0:00"
                     status_labels["phase"].text = (
-                        "MATCH COMPLETE - sandbox free play (RESET MATCH to replay)"
+                        "MATCH COMPLETE - sandbox free play"
                     )
                 else:
                     arena = arena_timer_seconds(elapsed)
@@ -2233,49 +2270,63 @@ def main() -> None:
                     except Exception:
                         pass
                 score_txt = (
-                    f"FUEL scored   RED {router.scored['red']}   BLUE {router.scored['blue']}"
+                    f"RED {router.scored['red']}   BLUE {router.scored['blue']}"
                 )
                 if controls["auto_fuel"]:
                     autos = controls["auto_fuel"]
                     resting = str(controls["first_inactive"] or "").upper()
                     score_txt += (
-                        f"   (AUTO {autos['red']}-{autos['blue']}, {resting} rests first)"
+                        f"    AUTO {autos['red']}-{autos['blue']}  ({resting} first off)"
                     )
                 status_labels["score"].text = score_txt
+                status_labels["fuel_inventory"].text = _fuel_label(
+                    stats["fuel_total_frc"], len(controller.magazine) if controller else 0,
+                    len(router.pending),
+                )
                 if controller is not None:
-                    mode = "EXTENDED" if controls["storage_extended"] else "COMPACT"
+                    pos, _ = controller.chassis_pose()
+                    status_labels["pose"].text = (
+                        f"X {pos[0]:+.2f} m     Y {pos[1]:+.2f} m     "
+                        f"Yaw {math.degrees(controller.chassis_yaw()):+.1f} deg"
+                    )
+                    mode = _storage_label(controller.storage_position, controller.mechanism_phase)
                     status_labels["robot"].text = (
-                        f"Robot {mode} | intake {'ON' if controls['intake'] else 'OFF'} | "
-                        f"intake rate {args.gui_intake_substeps}x | "
-                        f"hopper {len(controller.magazine)} | fired {controller.shots_fired} | "
-                        f"target {str(controls['hub']).upper()}"
+                        f"{mode}  |  intake {'ON' if controller.intake_on else 'OFF'}  |  "
+                        f"fired {controller.shots_fired}  |  target "
+                        f"{'BLUE' if policy is not None else str(controls['hub']).upper()}"
                     )
                     solution = controller.last_aim_solution
                     st = last_status or {}
                     auto_ui = (not sandbox_ui) and elapsed < AUTO_DURATION_S
+                    rpm = 60. * (controller.measured_flywheel_rps() or 0.)
+                    target_rpm = 60. * controller.flywheel_command_rps
+                    drum = f"Drum {rpm:.0f}/{target_rpm:.0f} RPM" if target_rpm else "Drum off"
                     if (controls["hold"] or controls["ferry"]) and solution:
-                        kind = (
-                            "FERRY" if solution.get("mode") == "ferry" else "Auto aim"
-                        )
+                        mode_name = "FERRY " if solution.get("mode") == "ferry" else ""
                         if not bool(solution["valid"]):
                             aim_state = "BLOCKED: " + str(
                                 solution.get("blocked_reason", "no shot")
                             )
-                        elif bool(solution["aligned"]):
-                            aim_state = "FIRING"
+                        elif st.get("clearing_bridge"):
+                            aim_state = "CLEARING"
+                        elif st.get("feeding"):
+                            aim_state = "FEEDING"
+                        elif st.get("state") == "FEEDING":
+                            aim_state = "SPINNING UP"
+                        elif st.get("state") == "BLOCKED":
+                            aim_state = str(st.get("blocked_reason", "blocked"))
                         else:
                             aim_state = "LOCKING"
                         status_labels["aim"].text = (
-                            f"{kind} {aim_state} | d={float(solution.get('distance_m', 0.0)):.2f} m"
-                            f" | {st.get('state', 'IDLE')}"
+                            f"{mode_name}{aim_state} | {float(solution.get('distance_m', 0.0)):.2f} m | {drum}"
                         )
                     elif auto_ui:
                         status_labels["aim"].text = (
-                            "AUTO ready - manual controls enabled; no auto-fire"
+                            f"{drum} | AUTO · manual control"
                         )
                     else:
                         status_labels["aim"].text = (
-                            "Idle - SPACE: aim & shoot | F: ferry to our zone"
+                            f"{drum} | SPACE shoot · F ferry"
                         )
             if _realtime:
                 # Absolute deadlines prevent per-frame sleep jitter from
@@ -2283,7 +2334,7 @@ def main() -> None:
                 # late there is no sleep; adaptive rendering above lets the
                 # fixed-step simulation catch up to wall time.
                 _sleep_until_realtime(
-                    _perf_wall0 + (sim.current_time - _perf_sim0),
+                    _pace_origin + (sim.current_time - _perf_sim0),
                     now_fn=_time.perf_counter,
                     sleep_fn=_time.sleep,
                 )

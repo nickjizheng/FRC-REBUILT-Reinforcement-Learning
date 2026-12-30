@@ -37,8 +37,10 @@ import numpy as np
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-ROUTER_PERIOD_S = 0.02  # HubRouter.step cadence in run_sim.py (every 5 frames @ 250 Hz)
-INJECT_Z = 0.95         # inside the sensor z-band [0.78, 1.16]
+from frc_rebuilt.rollers import PHYSICS_HZ
+
+ROUTER_PERIOD_S = 1 / 30
+INJECT_Z = 2.18         # drop through rim and throat
 FLOOR_Z = 0.15          # "reached the floor" threshold (ball rest center = 0.076)
 NEUTRAL_ABS_Y = 2.70    # "reached the neutral zone" threshold
 STUCK_Z = 0.30
@@ -120,7 +122,7 @@ def run_sim_validation(args, delay_stats: dict) -> dict:
         print("HUBVAL_SCENE", json.dumps(scene_stats), flush=True)
 
         fuel_view = RigidPrim("/World/Fuel/Fuel_.*", reset_xform_properties=False)
-        sim = SimulationContext(physics_dt=0.004, rendering_dt=1 / 60, stage_units_in_meters=1.0)
+        sim = SimulationContext(physics_dt=1 / PHYSICS_HZ, rendering_dt=1 / 60, stage_units_in_meters=1.0)
         sim.reset()
         fuel_view.initialize()
         count = len(builder.ball_prims)
@@ -129,7 +131,7 @@ def run_sim_validation(args, delay_stats: dict) -> dict:
         def as_np(v):
             return v.detach().cpu().numpy() if hasattr(v, "detach") else np.asarray(v)
 
-        dt = 0.004
+        dt = 1 / PHYSICS_HZ
         total_frames = int(round(args.duration / dt))
         inj_rng = random.Random(20260704)
 
@@ -154,7 +156,7 @@ def run_sim_validation(args, delay_stats: dict) -> dict:
         for frame in range(1, total_frames + 1):
             elapsed = frame * dt
             sim.step(render=False)
-            if frame % 5:
+            if frame % (PHYSICS_HZ // 30):
                 continue
 
             pending_before = dict(router.pending)
@@ -217,7 +219,7 @@ def run_sim_validation(args, delay_stats: dict) -> dict:
                 ep["measured_latency_s"] = lat
                 ep["latency_minus_delay_s"] = lat - ep["sampled_delay_s"]
                 hub = HubRouter.HUBS[ep["alliance"]]
-                exp_pos = np.array([HubRouter.EXIT_X[ep["exit"]], hub["exit_y"], 1.02], dtype=np.float64)
+                exp_pos = np.array([HubRouter.EXIT_X[ep["exit"]], hub["exit_y"], HubRouter.EXIT_Z], dtype=np.float64)
                 exp_vel = np.array([0.0, hub["direction_y"] * 1.0, -0.08], dtype=np.float64)
                 pos_dev = float(np.abs(positions_np[idx].astype(np.float64) - exp_pos).max())
                 vel_dev = float(np.abs(velocities_np[idx].astype(np.float64) - exp_vel).max())
@@ -317,6 +319,7 @@ def run_sim_validation(args, delay_stats: dict) -> dict:
                     indices = np.asarray([idx], dtype=np.int32)
                     fuel_view.set_world_poses(positions=pos, indices=indices)
                     fuel_view.set_linear_velocities(np.zeros((1, 3), dtype=np.float32), indices=indices)
+                    fuel_view.set_angular_velocities(np.zeros((1, 3), np.float32), indices=indices)
                     inject_wait[idx] = {"t": elapsed, "alliance": alliance}
                     injections.append(
                         {"index": int(idx), "t": round(elapsed, 3), "alliance": alliance, "x": float(pos[0, 0])}
@@ -327,7 +330,7 @@ def run_sim_validation(args, delay_stats: dict) -> dict:
                 in_burst = args.burst_start <= elapsed < args.burst_stop
                 next_inject_t += args.burst_interval if in_burst else args.inject_interval
 
-            if frame % 2500 == 0:
+            if frame % (10 * PHYSICS_HZ) == 0:
                 print(
                     f"HUBVAL_PROGRESS t={elapsed:.1f}s injected={inject_n} "
                     f"detected={router.detected} released={router.released} pending={len(router.pending)}",
